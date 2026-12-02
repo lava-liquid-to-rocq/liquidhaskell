@@ -90,20 +90,23 @@ undefinedReft = Calc.mkVar "undefined"
 instance Show a => Show (AnnInfo a) where
   show (AI hm) = show (HM.toList hm)
 
-data ExtractionTypes = ExtractionTypes (AnnInfo SpecType) (M.Map Int (Either String [SpecType]))
+data ExtractionTypes = ExtractionTypes SLH.PredicateTypes (AnnInfo SpecType) (M.Map Int (Either String [SpecType]))
+
+predicateTypesOf :: ExtractionTypes -> SLH.PredicateTypes
+predicateTypesOf (ExtractionTypes predicateTypes _ _) = predicateTypes
 
 -- | Translate Haskell binders, with mutually recursive binders unsupported for now.
 -- Entry point for the translations in this module
 --
 -- > transBind(NonRec f = e) = trans(f,e)
 -- > transBind(Rec [f_1 = e_1, …, f_n = e_n]) = trans(f_1,e_1)
-transBind :: (CoreBinder b) => String -> AnnInfo SpecType -> M.Map Int (Either String [SpecType]) -> Bind b -> Def
-transBind modId annotations typeApps binds = case binds of
+transBind :: (CoreBinder b) => SLH.PredicateTypes -> String -> AnnInfo SpecType -> M.Map Int (Either String [SpecType]) -> Bind b -> Def
+transBind predicateTypes modId annotations typeApps binds = case binds of
   NonRec b e -> mkDef b e
   Rec [(b, e)] -> mkDef b e
   Rec defs -> error $ "Mutually recursive definitions " ++ show (map fst defs) ++ " not yet supported."
   where
-    infTypes = ExtractionTypes annotations typeApps
+    infTypes = ExtractionTypes predicateTypes annotations typeApps
     mkDef b e =
       let (args, body) = flattenFun modId infTypes (f b) e
        in Def (f b) args body False
@@ -161,7 +164,7 @@ flattenCoreApp modId infTypes f e =
         case hd of
           Var name -> trace ("type of " ++ show name ++ " = " ++ show tphd) (id, VarHead headSym)
             where
-              tphd = SLH.transType "" (SLH.ConstrArgsCtx Nothing []) <$> binderType infTypes name
+              tphd = SLH.transType (predicateTypesOf infTypes) "" (SLH.ConstrArgsCtx Nothing []) <$> binderType infTypes name
               headSym = case classifyHead . stripLegalName modId $ show name of
                 HGeneric n | isDataConId name -> HDC n
                 h -> h
@@ -176,8 +179,8 @@ flattenCoreApp modId infTypes f e =
     transArg :: (CoreBinder b) => Expr b -> (Calc.Expr -> Calc.Expr, CalcArg)
     transArg (Tick tick (Type _))
       | Just index <- typeAppMarker tick =
-          let ExtractionTypes _ typeApps = infTypes
-              translate = SLH.transType modId (SLH.ConstrArgsCtx Nothing [])
+          let ExtractionTypes predicateTypes _ typeApps = infTypes
+              translate = SLH.transType predicateTypes modId (SLH.ConstrArgsCtx Nothing [])
               typeArg = case M.lookup index typeApps of
                 Just (Right (tp : rest))
                   | let translated = translate tp
@@ -285,7 +288,7 @@ transLet modId infTypes f bind body =
           -- variables bound in the translated type using the names introduced
           -- by the λs in Core
           let (ys, ex') = collectLambdas ex
-              tp = SLH.transType "" (SLH.ConstrArgsCtx Nothing []) <$> binderType infTypes x
+              tp = SLH.transType (predicateTypesOf infTypes) "" (SLH.ConstrArgsCtx Nothing []) <$> binderType infTypes x
            in Calc.Let
                 (stripLegalName modId $ show x)
                 (Calc.renameParams ys <$> tp)
@@ -312,7 +315,7 @@ deconstructBind (Rec []) = error "Found empty list of mutually recursive binders
 
 -- | Retrieves the type inferred by Liquid Haskell for a variable
 binderType :: (Show b, NamedThing b) => ExtractionTypes -> b -> Maybe SpecType
-binderType (ExtractionTypes (AI infTypes) _) x =
+binderType (ExtractionTypes _ (AI infTypes) _) x =
   case HM.lookup (getSrcSpan x) infTypes of
     Just [(Just qualifName, tp)] ->
       return $ assert (Text.unpack (snd $ Text.breakOnEnd (Text.singleton '.') qualifName) == show x) tp

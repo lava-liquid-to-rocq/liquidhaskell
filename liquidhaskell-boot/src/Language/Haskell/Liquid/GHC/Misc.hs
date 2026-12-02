@@ -30,6 +30,7 @@ import           Prelude                                    hiding (error)
 import           Liquid.GHC.API            as Ghc hiding
   (L, get, line, sourceName, showPpr, panic, showSDoc)
 import qualified Liquid.GHC.API            as Ghc (GenLocated (L))
+import           GHC.Hs (GhcTc)
 
 
 import           Data.Char                                  (isDigit, isLower, isSpace, isUpper)
@@ -759,6 +760,29 @@ isEvVar x = isPredVar x || isTyVar x || isCoVar x
 
 elabRnExpr :: LHsExpr GhcPs -> TcRn CoreExpr
 elabRnExpr rdr_expr = do
+    full_expr <- typecheckRnExpr rdr_expr
+    (ds_msgs, me) <- initDsTc $ dsLExpr full_expr
+
+    logger <- getLogger
+    diag_opts <- initDiagOpts <$> getDynFlags
+    print_config <- initDsMessageOpts <$> getDynFlags
+    liftIO $ printMessages logger print_config diag_opts ds_msgs
+
+    case me of
+      Nothing -> failM
+      Just e -> do
+        when (errorsOrFatalWarningsFound ds_msgs)
+          failM
+        -- `collectArgs` only takes direct applications. Another option would
+        -- be using `collectFunSimple` here, which also looks through casts and
+        -- ticks. We use the more conservative `collectArgs` for now.
+        return $ fst $ Ghc.collectArgs $ inlineEvidenceLets e
+
+-- | Typecheck and zonk a Haskell query. RefCore reads the inferred
+-- 'WpTyApp' wrappers from the result. 'elabRnExpr' also uses this helper
+-- and then desugars the expression to Core.
+typecheckRnExpr :: LHsExpr GhcPs -> TcRn (LHsExpr GhcTc)
+typecheckRnExpr rdr_expr = do
     (rn_expr, _fvs) <- rnLExpr rdr_expr
     failIfErrsM
 
@@ -780,23 +804,7 @@ elabRnExpr rdr_expr = do
 
     -- Reintroduce the solved evidence before desugaring. In particular, this
     -- makes dictionary and superclass-selector bindings available.
-    full_expr <- zonkTopLExpr (mkHsDictLet evbs tc_expr)
-    (ds_msgs, me) <- initDsTc $ dsLExpr full_expr
-
-    logger <- getLogger
-    diag_opts <- initDiagOpts <$> getDynFlags
-    print_config <- initDsMessageOpts <$> getDynFlags
-    liftIO $ printMessages logger print_config diag_opts ds_msgs
-
-    case me of
-      Nothing -> failM
-      Just e -> do
-        when (errorsOrFatalWarningsFound ds_msgs)
-          failM
-        -- `collectArgs` only takes direct applications. Another option would
-        -- be using `collectFunSimple` here, which also looks through casts and
-        -- ticks. We use the more conservative `collectArgs` for now.
-        return $ fst $ Ghc.collectArgs $ inlineEvidenceLets e
+    zonkTopLExpr (mkHsDictLet evbs tc_expr)
 
 -- | inlineEvidenceLets will check traverse a Core expression and inline
 --   the definition of let bindings which serve as evidence variables.

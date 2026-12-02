@@ -1,20 +1,42 @@
+{-# LANGUAGE LambdaCase #-}
 {-# OPTIONS_GHC -Wall #-}
 
-module Language.Haskell.Liquid.RefCore.SpecToLH (transSig, transType, showppStripped, bops, builtinDCs, builtinTCs, InternalCont (..), transVarName) where
+module Language.Haskell.Liquid.RefCore.SpecToLH
+  ( transSig, transType, showppStripped, bops, builtinDCs, builtinTCs
+  , InternalCont (..), transVarName
+  , PredicateTypes, annotatePredicateTypes
+  ) where
 
 import Control.Monad (filterM)
+import Control.Monad.Trans.Class (lift)
+import Control.Monad.Trans.State.Strict (StateT, get, modify', put, runStateT)
 import Control.Monad.Extra (allM, ifM)
 import Control.Monad.Reader (Reader, asks, runReader)
 import Data.Char (isUpper)
-import Data.List (isInfixOf)
+import Data.Foldable (toList)
+import qualified Data.HashSet as HS
+import qualified Data.IntMap.Strict as IM
+import Data.List (isInfixOf, nub, stripPrefix)
 import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe)
+import Text.Read (readMaybe)
 import Language.Fixpoint.Types (PPrint)
 import qualified Language.Fixpoint.Types as F
 import qualified Language.Haskell.Liquid.RefCore.Calculus as Calc
 import Language.Haskell.Liquid.RefCore.Misc
 import Language.Haskell.Liquid.RefCore.Names (Id, ffTmName, ttTmName, vvName)
-import Language.Haskell.Liquid.Types.RType (PVarBV (PV), RTVar (RTVar), RTyCon (RTyCon), RTyVar (RTV), RTypeBV (..), SpecType, UReft, UReftBV (MkUReft))
+import Language.Haskell.Liquid.Types.RType (PVarBV (PV), RTVar (RTVar), RTyCon (RTyCon), RTyVar (RTV), RTypeBV (..), SpecType, makeRTVar, UReft, UReftBV (MkUReft))
+import Language.Haskell.Liquid.Bare.Elaborate (fixExprToHsExpr, fixExprToHsExprWith, specTypeToLHsType)
+import qualified Language.Haskell.Liquid.GHC.Misc as GM
+import Language.Haskell.Liquid.Types.RefType (ofType, toType)
+import Language.Haskell.Liquid.Types.RTypeOp (rFun)
+import qualified GHC.Builtin.Types as Ghc
+import qualified GHC.Core.Type as Ghc
+import qualified GHC.Hs as Ghc
+import qualified GHC.Data.Strict as Strict
+import qualified GHC.Plugins as Ghc
+import qualified GHC.Tc.Types.Evidence as Ghc
+import GHC.Tc.Utils.Monad (TcM, discardConstraints, discardWarnings, tryTcDiscardingErrs)
 import GHC.Types.Var (isTyVar)
 import GHC.Types.Name (getOccString)
 -- import Debug.Trace (trace)
@@ -84,9 +106,9 @@ parseConstrPred modId symb = case split '$' $ F.showpp symb of
 -- > transType(RAllT (RVar n _) typ ref) = {x:tp | transRef(x,ref)} -- where transType(typ) = {_:tp | _} and x = showName n
 -- > transType(PType (PV n _ _ _) typ) = {n:tp | true} -- where transType(typ) = {_:tp | _}
 -- > transType(RApp f _ _ reft) = {x: (transCon f) | transRef(x,reft)} -- where reft = {x: _ | _}
-transType :: Id -> InternalCont -> SpecType -> Calc.RefType
+transType :: PredicateTypes -> Id -> InternalCont -> SpecType -> Calc.RefType
 -- Type variables and type constructors
-transType modId intCont (RVar (RTV n) ref) =
+transType predicateTypes modId intCont (RVar (RTV n) ref) =
   if isTyVar n
     then Calc.RefType vvName (Calc.TyVar x) reft
     else Calc.RefType x (M.findWithDefault (Calc.TC x []) x builtinTCs) reft
@@ -98,43 +120,43 @@ transType modId intCont (RVar (RTV n) ref) =
   where
     -- x = showName modId n
     x = getOccString n
-    reft = transRef modId intCont vvName ref
+    reft = transRef predicateTypes modId intCont vvName ref
 -- Functions
-transType modId intCont (RFun f _ arg ret _) =
+transType predicateTypes modId intCont (RFun f _ arg ret _) =
   -- trace ("transType RFun" ++ show func) $
   Calc.ArrType x argTp' retTp'
   where
     x = transVarName modId f
-    argTp' = transType modId intCont arg
-    retTp' = transType modId intCont ret
+    argTp' = transType predicateTypes modId intCont arg
+    retTp' = transType predicateTypes modId intCont ret
 -- Forall
-transType modId intCont (RAllT (RTVar (RTV n) _) typ _) =
-  Calc.FAType (getOccString n) (transType modId intCont typ)
+transType predicateTypes modId intCont (RAllT (RTVar (RTV n) _) typ _) =
+  Calc.FAType (getOccString n) (transType predicateTypes modId intCont typ)
 -- Abstract refinements
-transType modId intCont (RAllP (PV n _ _) typ) =
-  wrapWith x Calc.ttTm (transType modId intCont typ)
+transType predicateTypes modId intCont (RAllP (PV n _ _) typ) =
+  wrapWith x Calc.ttTm (transType predicateTypes modId intCont typ)
   where
     x = showName modId n
 -- Application of type constructor/builtin to types
 -- transType _ _ rapp@(RApp {}) | trace ("transType " ++ show rapp) False = undefined
-transType modId intCont (RApp f args _ reft) = Calc.RefType x (transCon f) r
+transType predicateTypes modId intCont (RApp f args _ reft) = Calc.RefType x (transCon f) r
   where
-    x = refVar modId intCont reft
-    r = transRef modId intCont x reft
+    x = transVarName modId (refinementBinder reft)
+    r = transRef predicateTypes modId intCont x reft
     -- Translation of an RTyCon as a builtin or as a type constructor
     -- TODO: translation of builtin list
     transCon :: RTyCon -> Calc.BaseType
     transCon (RTyCon tc [] _) = M.findWithDefault (Calc.TC name argsT) name builtinTCs
       where
         name = showppStripped modId tc
-        argsT = map (transType modId intCont) args
+        argsT = map (transType predicateTypes modId intCont) args
     transCon c =
       unsupported $ "Type constructor applied to predicate variables: abstract refinements are not supported: " ++ show c
-transType _ _ (REx {}) = unsupported "transType: unsupported REx"
-transType _ _ (RExprArg {}) = unsupported "transType: unsupported RExprArg"
-transType _ _ (RAppTy {}) = unsupported "transType: unsupported RAppTy"
-transType _ _ (RRTy {}) = unsupported "transType: unsupported RRTy"
-transType _ _ (RHole {}) = unsupported "transType: unsupported RHole"
+transType _ _ _ (REx {}) = unsupported "transType: unsupported REx"
+transType _ _ _ (RExprArg {}) = unsupported "transType: unsupported RExprArg"
+transType _ _ _ (RAppTy {}) = unsupported "transType: unsupported RAppTy"
+transType _ _ _ (RRTy {}) = unsupported "transType: unsupported RRTy"
+transType _ _ _ (RHole {}) = unsupported "transType: unsupported RHole"
 
 -- | Re-bind a translated type under the name @x@ with refinement @reft@:
 -- on a base type it replaces the refinement, on an arrow it wraps the whole
@@ -148,24 +170,20 @@ wrapWith _ _ (Calc.FAType {}) = unsupported "wrapWith: unsupported FAType"
 showName :: (Show a) => Id -> a -> String
 showName modId = transVarName modId . show
 
--- MkUReft (F.Reft (s, tm)) is the representation of {s:_ | tm}
-transRefType :: Id -> InternalCont -> UReft -> (F.Symbol, Calc.Reft)
-transRefType modId intCont (MkUReft (F.Reft (s, tm)) _) = (s, runReader (transExp modId binder tm) intCont)
+refinementBinder :: UReft -> F.Symbol
+refinementBinder (MkUReft (F.Reft (s, _)) _) = s
+
+transRef :: PredicateTypes -> Id -> InternalCont -> Id -> UReft -> Calc.Reft
+transRef predicateTypes modId intCont x (MkUReft (F.Reft (s, predicate)) _) =
+  Calc.subst (Calc.Rename x) binder (runReader (transExp predicateTypes modId binder predicate) intCont)
   where
     binder = transVarName modId s
-
-transRef :: Id -> InternalCont -> String -> UReft -> Calc.Reft
-transRef modId intCont x r =
-  let (s, ref') = transRefType modId intCont r
-   in Calc.subst (Calc.Rename x) (transVarName modId s) ref'
-
-refVar :: Id -> InternalCont -> UReft -> String
-refVar modId intCont = transVarName modId . fst . transRefType modId intCont
 
 internal :: Id -> F.Expr -> Reader InternalCont Bool
 internal modId = go
   where
     go (F.PAtom _ e1 e2) = (||) <$> go e1 <*> go e2
+    go (F.ETApp f _) = go f
     go (F.EApp f t') = (||) <$> go f <*> go t'
     go (F.EVar sym) = internalConstrRef modId sym
     go (F.PAnd es) = allM go es
@@ -190,8 +208,8 @@ internal modId = go
 -- > transExpr(Ebin f e1 e2) = Ebin (transExpr e1) (transExpr e2)
 -- > transExpr(if e1 then e2 else e3) = (e1 && e2) || (not e1 && e3)
 -- > transExpr(or [e1,…,en])= ||_{ei} trans(ei)
-transExp :: Id -> Id -> F.Expr -> Reader InternalCont Calc.Reft
-transExp modId binder = transExpr
+transExp :: PredicateTypes -> Id -> Id -> F.Expr -> Reader InternalCont Calc.Reft
+transExp predicateTypes modId binder = transExpr
   where
     -- Construct a Var or DC depending on whether the name looks like
     -- a Haskell data constructor (starts with uppercase) and is not
@@ -209,7 +227,10 @@ transExp modId binder = transExpr
     go F.PFalse = pure Calc.ffTm
     go (F.PAtom brel e1 e2) =
       Calc.Bop (transBrel brel) <$> transExpr e1 <*> transExpr e2
-    go app@(F.EApp {}) = goApp (flattenFixApp app)
+    go (F.EApp f arg) = Calc.App <$> go f <*> transExpr arg
+    go (F.ETApp f (F.FVar key))
+      | Just types <- IM.lookup key predicateTypes =
+          (\headTerm -> foldl Calc.TyApp headTerm (map translateType types)) <$> go f
     go (F.EVar sym) = pure $ mkVarOrDC (transVarName modId sym)
     go (F.PAnd es) = Calc.mkAnd <$> (mapM transExpr =<< filterM (fmap not . internalConstrRef modId) es)
     go (F.POr es) = foldOrs <$> mapM transExpr es
@@ -229,24 +250,16 @@ transExp modId binder = transExpr
       pure $ Calc.Bop Calc.Or (Calc.mkAnd [cTm, tTm]) (Calc.mkAnd [Calc.Neg cTm, eTm])
     go (F.ESym sym) = unsupported $ "Uninterpreted symbol encountered: " ++ show sym
     go term = unsupported $ "Undefined expr translation: \n" ++ F.showpp term
-    goApp (F.EVar f, ts) = foldl Calc.App (mkVarOrDC (transVarName modId f)) <$> mapM transExpr ts
-    goApp (other, _) = unsupported $ "Expected variable at head of application in transExp, got: " ++ F.showpp other
+    translateType = transType IM.empty modId (ConstrArgsCtx Nothing []) . ofType
     foldOrs [] = Calc.ttTm -- TODO: [LP] An empty disjunction should be false no?
     foldOrs rs = foldl1 (Calc.Bop Calc.Or) rs
-
-flattenFixApp :: F.Expr -> (F.Expr, [F.Expr])
-flattenFixApp = go []
-  where
-    go acc v@F.EVar {} = (v, acc)
-    go acc (F.EApp f t) = go (t : acc) f
-    go _ _ = unsupported "Application expected in flattenFixApp."
 
 -- | Translation of an arrow type
 --
 -- > transFun({f_1: t1 → {f_2: t_2 → {… → {f_n: t_n → t | _} … } | _} | _}) = ([(f_1, transType t_1), …, (f_n, transType t_n)], transType t) -- where n ≥ 0
 -- > -- with some subtleties on the names, that relies on an additional context parameter
-transFun :: Id -> Maybe Id -> SpecType -> Calc.RefType
-transFun modId fO spTp@(RFun g _ _ _ _) = go spTp [showppStripped modId g]
+transFun :: PredicateTypes -> Id -> Maybe Id -> SpecType -> Calc.RefType
+transFun predicateTypes modId fO spTp@(RFun g _ _ _ _) = go spTp [showppStripped modId g]
   where
     go :: SpecType -> [Id] -> Calc.RefType
     -- TODO: put an error or a warning if the ignored refinement is not trivial
@@ -254,17 +267,170 @@ transFun modId fO spTp@(RFun g _ _ _ _) = go spTp [showppStripped modId g]
       where
         (nO, func) = getFuncArgName modId f
         n = fromMaybe func nO
-        trans = transType modId (ConstrArgsCtx (Just n) vars)
-    go spTp' vars = transType modId (ConstrArgsCtx (Just f) vars) spTp'
+        trans = transType predicateTypes modId (ConstrArgsCtx (Just n) vars)
+    go spTp' vars = transType predicateTypes modId (ConstrArgsCtx (Just f) vars) spTp'
       where
         f = maybe (showppStripped modId g) (stripLegalName modId) fO
-transFun modId fO spTp = transType modId intCont spTp
+transFun predicateTypes modId fO spTp = transType predicateTypes modId intCont spTp
   where
     intCont = ConstrArgsCtx (stripLegalName modId <$> fO) []
 
 -- | Translation of a specification of LH SpecType
-transSig :: Id -> Maybe Id -> SpecType -> Calc.RefType
+transSig :: PredicateTypes -> Id -> Maybe Id -> SpecType -> Calc.RefType
 transSig = transFun
+
+-- | ETApp nodes in the exporter's copies of the specs refer to this table.
+-- Fixpoint's sort field is used only as a key. The payload is the GHC type.
+type PredicateTypes = IM.IntMap [Ghc.Type]
+
+-- | Ask GHC for the type arguments of polymorphic occurrences in exported
+-- predicates. The translation adds them to the original predicate with True
+-- refinements, for example @length {α} xs@ in EqList. A predicate that
+-- cannot be encoded or typechecked as a Haskell query keeps its original form.
+annotatePredicateTypes
+  :: M.Map F.Symbol Ghc.Var -> SpecType -> StateT PredicateTypes TcM SpecType
+annotatePredicateTypes globals = go [] M.empty
+  where
+    go tyVars scope = \case
+      RAllT binder@(RTVar (RTV tv) _) body refinement ->
+        RAllT binder <$> go (tv : tyVars) scope body <*> pure refinement
+      RAllP binder body -> RAllP binder <$> go tyVars scope body
+      RFun x info argument result refinement ->
+        RFun x info <$> go tyVars scope argument
+          <*> go tyVars (M.insert x argument scope) result <*> pure refinement
+      ty@(RVar tv refinement) ->
+        RVar tv <$> annotate tyVars scope ty refinement
+      ty@(RApp tc args props refinement) ->
+        RApp tc <$> traverse (go tyVars scope) args <*> pure props
+          <*> annotate tyVars scope ty refinement
+      ty -> pure ty
+
+    annotate tyVars scope valueType reft@(MkUReft (F.Reft (value, predicate)) props) =
+      case runStateT (walkPredicate True (const (lift Nothing)) (tag candidate) predicate) IM.empty of
+        Just (query, sites) | not (IM.null sites) -> do
+          let free = F.syms predicate
+              usedScope = M.filterWithKey (\x _ -> x `elem` free) bindings
+              localNames = M.mapWithKey (\x _ -> Ghc.mkVarUnqual (Ghc.fsLit (F.symbolString x))) usedScope
+              queryType = foldr (\tv result -> RAllT (makeRTVar (RTV tv)) result mempty)
+                (M.foldrWithKey rFun (ofType Ghc.boolTy) usedScope) (nub (tyVars ++ freeTypeVars usedScope))
+              body = fixExprToHsExprWith (variable localNames sites) query
+              lambda = foldr (\name -> Ghc.mkHsLam (Ghc.noLocA [Ghc.nlVarPat name])) body localNames
+              typedQuery = Ghc.noLocA $ Ghc.ExprWithTySig Ghc.noAnn lambda
+                (Ghc.hsTypeToHsSigWcType $ specTypeToLHsType queryType)
+          inferred <- lift $ tryTcDiscardingErrs (pure IM.empty) $
+            discardConstraints $ discardWarnings $ GM.withWiredIn $
+              collectTypeApps <$> GM.typecheckRnExpr typedQuery
+          let record x
+                | candidate x = do
+                    i <- get
+                    put (i + 1)
+                    case IM.lookup i inferred of
+                      Just args@(_ : _) -> do
+                        key <- lift (IM.size <$> get)
+                        lift $ modify' (IM.insert key args)
+                        pure $ F.ETApp (F.EVar x) (F.FVar key)
+                      _ -> pure (F.EVar x)
+                | otherwise = pure (F.EVar x)
+          (predicate', _) <- runStateT (walkPredicate False pure record predicate) 1
+          pure $ MkUReft (F.Reft (value, predicate')) props
+        _ -> pure reft
+      where
+        bindings = M.insert value valueType scope
+        candidate x = maybe False (not . null . fst . Ghc.splitForAllTyCoVars) $
+          case M.lookup x bindings of
+            Just ty -> Just (toType False ty)
+            Nothing -> Ghc.varType <$> M.lookup x globals
+
+    freeTypeVars = concatMap (filter Ghc.isTyVar . Ghc.nonDetEltsUniqSet . Ghc.tyCoVarsOfType . toType False)
+
+    tag candidate x
+      | candidate x = do
+          sites <- get
+          let i = IM.size sites + 1
+          put (IM.insert i x sites)
+          pure $ F.EVar (F.symbol (sitePrefix ++ show i))
+      | otherwise = pure (F.EVar x)
+
+    variable localNames sites sym
+      | Just key <- stripPrefix sitePrefix (F.symbolString sym) >>= readMaybe
+      , Just original <- IM.lookup key sites =
+          Ghc.L (Ghc.noAnnSrcSpan (siteSpan key)) (Ghc.unLoc (varExpr localNames original))
+      | otherwise = varExpr localNames sym
+
+    varExpr localNames sym
+      | Just rdr <- M.lookup sym localNames = Ghc.nlHsVar rdr
+      | Just var <- M.lookup sym globals = Ghc.nlHsVar $ Ghc.Exact $
+          maybe (Ghc.getName var) Ghc.dataConName (Ghc.isDataConId_maybe var)
+      | sym == F.symbol "==" = Ghc.nlHsVar (Ghc.mkVarUnqual (Ghc.fsLit "=="))
+      | sym == F.symbol "True" = Ghc.nlHsVar (Ghc.Exact (Ghc.dataConName Ghc.trueDataCon))
+      | sym == F.symbol "False" = Ghc.nlHsVar (Ghc.Exact (Ghc.dataConName Ghc.falseDataCon))
+      | otherwise = fixExprToHsExpr HS.empty (F.EVar sym)
+
+    sitePrefix = "$lavaPredicateOccurrence"
+
+-- | Walk the expression forms supported by the predicate exporter. The query
+-- uses LiquidHaskell's wired-in logical equality, including for disequality.
+walkPredicate :: Applicative m => Bool -> (F.Expr -> m F.Expr) -> (F.Symbol -> m F.Expr) -> F.Expr -> m F.Expr
+walkPredicate query unsupportedExpr visit = go
+  where
+    go (F.EVar x) = visit x
+    go (F.EApp f x) = F.EApp <$> go f <*> go x
+    go (F.EBin op x y)
+      | not query || F.showpp op `elem` ["+", "-", "*", "/", "*.", "/."] =
+          F.EBin op <$> go x <*> go y
+    go (F.EIte c x y) = F.EIte <$> go c <*> go x <*> go y
+    go (F.PAtom op x y)
+      | query, op == F.Eq = equality <$> go x <*> go y
+      | query, op == F.Ne = F.PNot <$> (equality <$> go x <*> go y)
+      | not query || op `elem` [F.Gt, F.Ge, F.Lt, F.Le] = F.PAtom op <$> go x <*> go y
+    go (F.PAnd xs) = F.PAnd <$> traverse go xs
+    go (F.POr xs) = F.POr <$> traverse go xs
+    go (F.PImp x y) = F.PImp <$> go x <*> go y
+    go (F.PIff x y) = F.PIff <$> go x <*> go y
+    go (F.PNot x) = F.PNot <$> go x
+    go F.PTrue | query = pure $ F.EVar (F.symbol "True")
+    go F.PFalse | query = pure $ F.EVar (F.symbol "False")
+    go e@(F.ECon (F.I _)) = pure e
+    go e@(F.ECon (F.R _)) = pure e
+    go e = unsupportedExpr e
+    equality x y = F.EApp (F.EApp (F.EVar (F.symbol "==")) x) y
+
+siteSpan :: Int -> Ghc.SrcSpan
+siteSpan i = Ghc.RealSrcSpan (Ghc.mkRealSrcSpan start end) Strict.Nothing
+  where
+    start = Ghc.mkRealSrcLoc predicateFile i 1
+    end = Ghc.mkRealSrcLoc predicateFile i 2
+
+predicateFile :: Ghc.FastString
+predicateFile = Ghc.fsLit "<RefCore predicate>"
+
+-- | Read only wrappers attached to tagged occurrences, before desugaring.
+collectTypeApps :: Ghc.LHsExpr Ghc.GhcTc -> IM.IntMap [Ghc.Type]
+collectTypeApps = visit
+  where
+    visit expr = collect (Ghc.getLocA expr) (Ghc.unLoc expr)
+    collect loc = \case
+      Ghc.XExpr (Ghc.WrapExpr wrapper expr)
+        | Ghc.RealSrcSpan span' _ <- loc
+        , Ghc.srcSpanFile span' == predicateFile ->
+            IM.unionWith (++) (collect loc expr) (IM.singleton (Ghc.srcSpanStartLine span') (wrappingTypes wrapper))
+        | otherwise -> collect loc expr
+      Ghc.XExpr (Ghc.ExpandedThingTc _ expr) -> collect loc expr
+      Ghc.HsApp _ f x -> visit f <> visit x
+      Ghc.HsPar _ expr -> visit expr
+      Ghc.HsLet _ _ expr -> visit expr
+      Ghc.ExprWithTySig _ expr _ -> visit expr
+      Ghc.HsIf _ c x y -> visit c <> visit x <> visit y
+      Ghc.ExplicitList _ xs -> foldMap visit xs
+      Ghc.HsLam _ _ (Ghc.MG _ matches) -> foldMap match (Ghc.unLoc matches)
+      _ -> IM.empty
+
+    match (Ghc.L _ Ghc.Match { Ghc.m_grhss = Ghc.GRHSs _ alternatives _ }) =
+      foldMap (\(Ghc.L _ (Ghc.GRHS _ _ body)) -> visit body) (toList alternatives)
+
+    wrappingTypes (Ghc.WpCompose outer inner) = wrappingTypes inner ++ wrappingTypes outer
+    wrappingTypes (Ghc.WpTyApp ty) = [ty]
+    wrappingTypes _ = []
 
 -- | Trivial translation of binary relations
 transBrel :: F.Brel -> Calc.Bop

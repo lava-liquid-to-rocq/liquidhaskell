@@ -15,6 +15,8 @@
 
 module Language.Haskell.Liquid.Bare.Elaborate
   ( fixExprToHsExpr
+  , fixExprToHsExprWith
+  , specTypeToLHsType
   , elaborateSpecType
   -- , buildSimplifier
   )
@@ -554,55 +556,64 @@ renameBinderSort f = rename
 --   It allows us to bypass the GHC parser and use arbitrary symbols
 --   for identifiers (compared to using the string API)
 fixExprToHsExpr :: S.HashSet F.Symbol -> F.Expr -> LHsExpr GhcPs
-fixExprToHsExpr _ (F.ECon c) = constantToHsExpr c
-fixExprToHsExpr env (F.EVar x)
+fixExprToHsExpr env = fixExprToHsExprWith variable
+ where
+ variable x
   | x == F.symbol (show '[]) =  GM.notracePpr "Empty" $ nlHsVar (mkVarUnqual (mkFastString "[]"))
   | x == F.symbol (show '(:)) = GM.notracePpr "Cons" $ nlHsVar (mkVarUnqual (mkFastString ":"))
   | otherwise = GM.notracePpr "Var" $ nlHsVar (symbolToRdrName env x)
-fixExprToHsExpr env (F.EApp e0 e1) =
-  mkHsApp (fixExprToHsExpr env e0) (fixExprToHsExpr env e1)
-fixExprToHsExpr env (F.ENeg e) =
-  mkHsApp (nlHsVar (nameRdrName negateName)) (fixExprToHsExpr env e)
 
-fixExprToHsExpr env (F.EBin bop e0 e1) = mkHsApp
-  (mkHsApp (bopToHsExpr bop) (fixExprToHsExpr env e0))
-  (fixExprToHsExpr env e1)
-fixExprToHsExpr env (F.EIte p e0 e1) = nlHsIf (fixExprToHsExpr env p)
-                                              (fixExprToHsExpr env e0)
-                                              (fixExprToHsExpr env e1)
+-- | Embed a predicate with caller-supplied locations and names on variables.
+-- RefCore tags each polymorphic occurrence with its own source span so it
+-- can find that occurrence's type arguments in the typechecked query.
+-- 'fixExprToHsExpr' supplies LiquidHaskell's usual name resolution.
+fixExprToHsExprWith :: (F.Symbol -> LHsExpr GhcPs) -> F.Expr -> LHsExpr GhcPs
+fixExprToHsExprWith _ (F.ECon c) = constantToHsExpr c
+fixExprToHsExprWith var (F.EVar x) = var x
+fixExprToHsExprWith var (F.EApp e0 e1) =
+  mkHsApp (fixExprToHsExprWith var e0) (fixExprToHsExprWith var e1)
+fixExprToHsExprWith var (F.ENeg e) =
+  mkHsApp (nlHsVar (nameRdrName negateName)) (fixExprToHsExprWith var e)
+
+fixExprToHsExprWith var (F.EBin bop e0 e1) = mkHsApp
+  (mkHsApp (bopToHsExpr bop) (fixExprToHsExprWith var e0))
+  (fixExprToHsExprWith var e1)
+fixExprToHsExprWith var (F.EIte p e0 e1) = nlHsIf (fixExprToHsExprWith var p)
+                                              (fixExprToHsExprWith var e0)
+                                              (fixExprToHsExprWith var e1)
 
 -- FIXME: convert sort to HsType
 -- This is currently not doable because how do we know if FInt corresponds to
 -- Int or Integer?
-fixExprToHsExpr env (F.ECst e0 _    ) = fixExprToHsExpr env e0
--- fixExprToHsExpr env (F.PAnd []      ) = nlHsVar true_RDR
-fixExprToHsExpr _ (F.PAnd []      ) = nlHsVar true_RDR
-fixExprToHsExpr env (F.PAnd (e : es)) = L.foldr f (fixExprToHsExpr env e) es
+fixExprToHsExprWith var (F.ECst e0 _    ) = fixExprToHsExprWith var e0
+-- fixExprToHsExprWith var (F.PAnd []      ) = nlHsVar true_RDR
+fixExprToHsExprWith _ (F.PAnd []      ) = nlHsVar true_RDR
+fixExprToHsExprWith var (F.PAnd (e : es)) = L.foldr f (fixExprToHsExprWith var e) es
  where
-  f x acc = mkHsApp (mkHsApp (nlHsVar and_RDR) (fixExprToHsExpr env x)) acc
+  f x acc = mkHsApp (mkHsApp (nlHsVar and_RDR) (fixExprToHsExprWith var x)) acc
 
 -- This would work in the latest commit
--- fixExprToHsExpr env (F.PAnd es  ) = mkHsApp
+-- fixExprToHsExprWith var (F.PAnd es  ) = mkHsApp
 --   (nlHsVar (varQual_RDR dATA_FOLDABLE (fsLit "and")))
---   (nlList $ fixExprToHsExpr env <$> es)
-fixExprToHsExpr env (F.POr es) = mkHsApp
+--   (nlList $ fixExprToHsExprWith var <$> es)
+fixExprToHsExprWith var (F.POr es) = mkHsApp
   (nlHsVar (varQual_RDR foldableModule (fsLit "or")))
-  (nlList $ fixExprToHsExpr env <$> es)
-fixExprToHsExpr env (F.PIff e0 e1) = mkHsApp
-  (mkHsApp (nlHsVar (mkVarUnqual (mkFastString "<=>"))) (fixExprToHsExpr env e0)
+  (nlList $ fixExprToHsExprWith var <$> es)
+fixExprToHsExprWith var (F.PIff e0 e1) = mkHsApp
+  (mkHsApp (nlHsVar (mkVarUnqual (mkFastString "<=>"))) (fixExprToHsExprWith var e0)
   )
-  (fixExprToHsExpr env e1)
-fixExprToHsExpr env (F.PNot e) =
-  mkHsApp (nlHsVar not_RDR) (fixExprToHsExpr env e)
-fixExprToHsExpr env (F.PAtom brel e0 e1) = mkHsApp
-  (mkHsApp (brelToHsExpr brel) (fixExprToHsExpr env e0))
-  (fixExprToHsExpr env e1)
-fixExprToHsExpr env (F.PImp e0 e1) = mkHsApp
-  (mkHsApp (nlHsVar (mkVarUnqual (mkFastString "==>"))) (fixExprToHsExpr env e0)
+  (fixExprToHsExprWith var e1)
+fixExprToHsExprWith var (F.PNot e) =
+  mkHsApp (nlHsVar not_RDR) (fixExprToHsExprWith var e)
+fixExprToHsExprWith var (F.PAtom brel e0 e1) = mkHsApp
+  (mkHsApp (brelToHsExpr brel) (fixExprToHsExprWith var e0))
+  (fixExprToHsExprWith var e1)
+fixExprToHsExprWith var (F.PImp e0 e1) = mkHsApp
+  (mkHsApp (nlHsVar (mkVarUnqual (mkFastString "==>"))) (fixExprToHsExprWith var e0)
   )
-  (fixExprToHsExpr env e1)
+  (fixExprToHsExprWith var e1)
 
-fixExprToHsExpr _ e =
+fixExprToHsExprWith _ e =
   todo Nothing ("toGhcExpr: Don't know how to handle " ++ show e)
 
 constantToHsExpr :: F.Constant -> LHsExpr GhcPs
@@ -666,6 +677,8 @@ symbolToRdrName env x
      | otherwise = varName
 
 
+-- | Encode the underlying Haskell type of a specification. RefCore uses
+-- this to give a predicate query the types of its enclosing binders.
 specTypeToLHsType :: SpecType -> LHsType GhcPs
 -- surprised that the type application is necessary
 specTypeToLHsType = \case

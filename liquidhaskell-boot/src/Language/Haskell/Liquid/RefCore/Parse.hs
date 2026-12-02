@@ -55,8 +55,8 @@ parseToSpecPair :: Id -> (Var, F.Located LhLib.SpecType) -> SpecPair
 parseToSpecPair modId (v, F.Loc _ _ spec) = (stripLegalName modId $ show (varName v), spec)
 
 -- | Parse refined type constructors into Calculus declarations
-parsePData :: Id -> PData -> [Calc.Decl]
-parsePData modId (PData cs typConstrs) =
+parsePData :: SLH.PredicateTypes -> Id -> PData -> [Calc.Decl]
+parsePData predicateTypes modId (PData cs typConstrs) =
   {- trace ("parsePData " ++ modId ++ "\n("++show constrs++", "++show typConstrs++")") $ -}
   map mkData (filter (not . isBuiltinDatatype . fst) typeNames)
   where
@@ -64,7 +64,7 @@ parsePData modId (PData cs typConstrs) =
     constrs :: [(Id, Calc.RefType)]
     constrs = map (parseSpec . parseToSpecPair modId) cs
     parseSpec (c, sig) =
-      let sigT = SLH.transSig modId (Just c) sig
+      let sigT = SLH.transSig predicateTypes modId (Just c) sig
           (αs, args', ret) = signatureToArgsRet sigT
           args_ = map defaultBind args'
           args = mkDistinct args_

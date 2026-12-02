@@ -480,11 +480,14 @@ checkLiquidHaskellContext lhContext = do
         -- F.Crash is also handled by reportResult and errorLogger
         case o_result out of
           F.Safe _ -> do
-            -- Export only after reporting the unchanged checking result.
-            when (refcore cfg) $ liftIO $ do
+            -- Run RefCore export after reporting SAFE. Extraction stays in
+            -- TcM for its predicate type queries, which operate on copies of
+            -- the checked specifications.
+            when (refcore cfg) $ do
               (calcSource, meta) <- extractCalculus (mkSrcInfo lhContext pmrTargetInfo pmrRefCoreCbs infTypes typeApps)
-              writeIlhBin meta calcSource
-              when (refcoreText cfg) $ writeIlh meta calcSource
+              liftIO $ do
+                writeIlhBin meta calcSource
+                when (refcoreText cfg) $ writeIlh meta calcSource
             return $ Right pmrClientLib
           _ | json moduleCfg -> failM
             | otherwise -> return $ Left $ ErrorsOccurred []
