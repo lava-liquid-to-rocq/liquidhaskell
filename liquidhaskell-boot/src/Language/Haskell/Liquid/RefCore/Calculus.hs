@@ -12,6 +12,7 @@ module Language.Haskell.Liquid.RefCore.Calculus
     BaseType (..),
     RefType (..),
     Decl (..),
+    ClassConstraint (..),
     Expr (..),
     Reft (..),
     TermVar (..),
@@ -102,15 +103,19 @@ data RefType
 
 -- | Declarations
 --
--- > D ::= data tc α* := (C :: R)*
--- >     | (reflect)? def f :: R := e
+-- > D ::= data tc α* [constraints] := (C :: R)*
+-- >     | (reflect)? def f [constraints] :: R := e
 data Decl
-  = -- | type constructor: name, type variables (for now all considered positive) and branches with (constructor name, type)
-    Data Id [Id] [(Id, RefType)]
-  | -- | (function) definition: name, type, body, is it reflected
-    Definition Id RefType Expr Bool
+  = -- | Datatype name, parameters, class context, and constructor signatures.
+    Data Id [Id] [ClassConstraint] [(Id, RefType)]
+  | -- | (function) definition: name, class context, type, body, is it reflected
+    Definition Id [ClassConstraint] RefType Expr Bool
   | -- | imported module: module name and its declarations
     Import Id [Decl]
+  deriving (Data, Eq, Show, Generic, Binary)
+
+-- | A class applied to its arguments. The argument types have trivial refinements.
+data ClassConstraint = ClassConstraint Id [RefType]
   deriving (Data, Eq, Show, Generic, Binary)
 
 -- TODO: make QMark, equality (and others?) actually polymorphic
@@ -618,18 +623,26 @@ instance Pretty RefType where
   pPrintPrec _ _ (FAType α tp) = sep ["∀" <> text α <> comma, pPrint tp]
 
 instance Pretty Decl where
-  pPrint (Data tc αs constrs) =
+  pPrint (Data tc αs context constrs) =
     sep [ppTC, nest identNb . sep $ map (\dc -> char '|' <+> ppConstr dc) constrs]
     where
-      ppTC = "data" <+> hsep (map text (tc : αs)) <+> ":="
+      ppTC = "data" <+> hsep (map text (tc : αs)) <+> ppClassContext context <+> ":="
       ppConstr (c, tpc) = text c <+> "::" <+> pPrint tpc
-  pPrint (Definition f tp e isRefl) =
+  pPrint (Definition f context tp e isRefl) =
     sep [ppRefl <+> ppF, nest identNb (pPrint e)]
     where
       ppRefl = if isRefl then "refl" else empty
-      ppF = "def" <+> text f <+> "::" <+> pPrint tp <+> ":="
+      ppF = "def" <+> text f <+> ppClassContext context <+> "::" <+> pPrint tp <+> ":="
   pPrint (Import modName decls) =
     vcat $ ("import" <+> text modName) : map (nest identNb . pPrint) decls
+
+ppClassContext :: [ClassConstraint] -> Doc
+ppClassContext [] = empty
+ppClassContext context = brackets (hsep (punctuate comma (map ppClass context)))
+  where
+    ppClass (ClassConstraint cls args) = hsep (text cls : map ppArgument args)
+    ppArgument (RefType _ (TyVar name) reft) | isTrivial reft = text name
+    ppArgument tp = pPrint tp
 
 instance Pretty Expr where
   pPrint (Reft r) = pPrint r

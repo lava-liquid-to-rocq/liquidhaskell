@@ -15,12 +15,13 @@ module Language.Haskell.Liquid.RefCore.Extract
   ) where
 
 import Control.Monad (forM, forM_, unless, when)
+import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.State.Strict (runStateT)
 import GHC.Tc.Utils.Monad (TcM)
 import qualified Data.Binary as Bin
 import Data.Bifunctor (bimap)
 import Data.Char (isSpace)
-import Data.List (intercalate, isPrefixOf)
+import Data.List (intercalate, isPrefixOf, nub)
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
 import System.Directory (createDirectoryIfMissing, getCurrentDirectory)
@@ -29,7 +30,7 @@ import qualified Text.PrettyPrint.HughesPJClass as PP
 
 import GHC.Core
 import GHC.Plugins hiding (Id, split)
-import qualified Language.Fixpoint.Types as F (Located, showpp, symbol, symbolString, val)
+import qualified Language.Fixpoint.Types as F (showpp, symbol, symbolString, val)
 import           Language.Fixpoint.Utils.Files (tempDirectory)
 import           Language.Haskell.Liquid.Types.RType (SpecType, TyConP (..))
 import qualified Language.Haskell.Liquid.Types.Specs as Specs
@@ -80,17 +81,26 @@ extractCalculus sinfo = do
         globals = Specs.giDefVars source ++ Specs.giImpVars source ++ Specs.giUseVars source
           ++ Specs.gsDataConIds (Specs.gsName targetSpec) ++ map fst allSpecs
         localTypes = M.fromList [(F.symbol v, varType v) | bind <- pb_binds pb, v <- localBinders bind, isNonCoVarId v]
-        annotate = SLH.annotatePredicateTypes (M.fromList [(F.symbol v, v) | v <- globals]) localTypes
-        annotateData pd = (\ctors -> pd { pdCtors = ctors }) <$> traverse (traverse (traverse annotate)) (pdCtors pd)
+        globalVars = M.fromList [(F.symbol v, v) | v <- globals]
+        annotate = SLH.annotatePredicateTypes globalVars localTypes
+        annotateFunction sig = do
+          let (declared, body) = SLH.splitFunctionContext moduleId sig
+          inferred <- lift $ SLH.inferPredicateContext moduleId globalVars body
+          (,) (nub (declared ++ inferred)) <$> annotate body
+        annotateData pd = do
+          contexts <- lift $ forM (pdCtors pd) $ \(v, sig) ->
+            (,) v <$> SLH.inferPredicateContext moduleId globalVars (F.val sig)
+          ctors <- traverse (traverse (traverse annotate)) (pdCtors pd)
+          pure pd { pdCtors = ctors, pdCtorContexts = contexts }
         AI annotations = s_infTypes sinfo
         adts = Specs.gsADTs (Specs.gsName targetSpec)
     ((ctors, specs, imported, infTypes, preparedBinds), predicateTypes) <- flip runStateT mempty $ do
       ctors <- annotateData localDecls
-      specs <- traverse (traverse annotate) (pb_specs pb)
+      specs <- traverse (traverse annotateFunction) (pb_specs pb)
       imported <- forM importNames $ \modName -> do
         let pdata = filterPDataForModule modName (pb_decls pb)
         datatypes <- annotateData pdata
-        signatures <- traverse (traverse (traverse annotate)) $ filter (varFromModule modName . fst) allSpecs
+        signatures <- traverse (traverse (annotateFunction . F.val)) $ filter (varFromModule modName . fst) allSpecs
         pure (modName, datatypes, signatures)
       infTypes <- traverse (traverse (traverse (annotate . normalizeType adts M.empty))) annotations
       preparedBinds <- forM (filter (not . isIgnoredBind) (pb_binds pb)) $ \bind -> do
@@ -98,7 +108,7 @@ extractCalculus sinfo = do
         (,) prepared <$> traverse (traverse (traverse annotate)) typeApps
       pure (ctors, specs, imported, AI infTypes, preparedBinds)
     let dataDecls = parsePData predicateTypes moduleId ctors
-        specMap = SLH.transSig predicateTypes moduleId Nothing <$> M.fromList specs
+        specMap = translateFunctionSig predicateTypes moduleId <$> M.fromList specs
         lhDefs = [CLH.transBind predicateTypes moduleId infTypes typeApps bind | (bind, typeApps) <- preparedBinds]
         defDecls = combineDefsAndLemmas $ pairLHDefsWithSigs moduleId lhDefs specMap (pb_vars pb)
         importDecls = [mkImportDecl predicateTypes moduleId pdata specs' modName | (modName, pdata, specs') <- imported]
@@ -179,7 +189,7 @@ getBindsAndSpecs modId sinfo = ParsedBinds
     Specs.TargetInfo src specs = s_targetInfo sinfo
     refls = Specs.gsReflects $ Specs.gsRefl specs
     getSpecPairs = map (bimap (stripLegalName modId . show) F.val) . Specs.gsTySigs . Specs.gsSig
-    getDataDecls (spdata, spnames) = PData (Specs.gsCtors spdata) (Specs.gsTconsP spnames)
+    getDataDecls (spdata, spnames) = PData (Specs.gsCtors spdata) (Specs.gsTconsP spnames) []
 
 getSrcPath :: String -> String -> String -> [String]
 getSrcPath moduleId filename workingPath = removeSuffix modulePrefixes folderPath where
@@ -224,19 +234,30 @@ filterPDataForModule :: String -> PData -> PData
 filterPDataForModule modStr pd =
   pd {pdTyCons = filter (tyConPFromModule modStr) (pdTyCons pd), pdCtors = filter (varFromModule modStr . fst) (pdCtors pd)}
 
-mkImportDecl :: SLH.PredicateTypes -> Id -> PData -> [(Var, F.Located SpecType)] -> String -> Calc.Decl
+mkImportDecl :: SLH.PredicateTypes -> Id -> PData -> [(Var, ([Calc.ClassConstraint], SpecType))] -> String -> Calc.Decl
 mkImportDecl predicateTypes moduleId pdata specs modName = Calc.Import modName (dataDs ++ defDs)
   where
     dataDs = parsePData predicateTypes moduleId pdata
     defDs = map mkDefStub specs
-    mkDefStub (v, locSpec) =
-      Calc.Definition
-        (stripLegalName moduleId (show (varName v)))
-        (SLH.transSig predicateTypes moduleId Nothing (F.val locSpec))
-        (Calc.Reft (Calc.Var (Calc.TermVar "imported" Nothing Calc.Global)))
-        False
+    mkDefStub (v, sig) =
+      let (context, tp) = translateFunctionSig predicateTypes moduleId sig
+       in Calc.Definition
+            (stripLegalName moduleId (show (varName v)))
+            context
+            tp
+            (Calc.Reft (Calc.Var (Calc.TermVar "imported" Nothing Calc.Global)))
+            False
 
-pairLHDefsWithSigs :: Id -> [CLH.Def] -> M.Map Id Calc.RefType -> [Var] -> [(CLH.Def, Maybe Calc.RefType, Bool)]
+translateFunctionSig
+  :: SLH.PredicateTypes -> Id -> ([Calc.ClassConstraint], SpecType)
+  -> ([Calc.ClassConstraint], Calc.RefType)
+translateFunctionSig predicateTypes moduleId (context, sig) = (filter inScope context, tp)
+  where
+    tp = SLH.transSig predicateTypes moduleId Nothing sig
+    (params, _, _) = Calc.arrs tp
+    inScope (Calc.ClassConstraint _ args) = Calc.freeVars args `S.isSubsetOf` S.fromList params
+
+pairLHDefsWithSigs :: Id -> [CLH.Def] -> M.Map Id ([Calc.ClassConstraint], Calc.RefType) -> [Var] -> [(CLH.Def, Maybe ([Calc.ClassConstraint], Calc.RefType), Bool)]
 pairLHDefsWithSigs modId defs specMap reflectedDecls = map single defs
   where
     reflectedNames :: S.Set Id

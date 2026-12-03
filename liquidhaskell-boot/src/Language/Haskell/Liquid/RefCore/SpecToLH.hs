@@ -4,11 +4,12 @@
 module Language.Haskell.Liquid.RefCore.SpecToLH
   ( transSig, transType, showppStripped, bops, builtinDCs, builtinTCs
   , InternalCont (..), transVarName
-  , PredicateTypes, annotatePredicateTypes
+  , PredicateTypes, annotatePredicateTypes, inferPredicateContext, splitFunctionContext
   ) where
 
 import Control.Monad (filterM)
 import Control.Monad.Trans.Class (lift)
+import Control.Monad.Trans.Writer.Strict (execWriterT, tell)
 import Control.Monad.Trans.State.Strict (StateT, get, modify', put, runStateT)
 import Control.Monad.Extra (allM, ifM)
 import Control.Monad.Reader (Reader, asks, runReader)
@@ -25,18 +26,29 @@ import qualified Language.Fixpoint.Types as F
 import qualified Language.Haskell.Liquid.RefCore.Calculus as Calc
 import Language.Haskell.Liquid.RefCore.Misc
 import Language.Haskell.Liquid.RefCore.Names (Id, ffTmName, ttTmName, vvName)
-import Language.Haskell.Liquid.Types.RType (PVarBV (PV), RTVar (RTVar), RTyCon (RTyCon), RTyVar (RTV), RTypeBV (..), SpecType, makeRTVar, UReft, UReftBV (MkUReft))
+import Language.Haskell.Liquid.Types.RType (PVarBV (PV), RTVar (RTVar), RTyCon (RTyCon), RTyVar (RTV), RTypeBV (..), SpecType, isClassType, makeRTVar, UReft, UReftBV (MkUReft))
 import Language.Haskell.Liquid.Bare.Elaborate (fixExprToHsExpr, fixExprToHsExprWith, specTypeToLHsType)
 import qualified Language.Haskell.Liquid.GHC.Misc as GM
 import Language.Haskell.Liquid.Types.RefType (ofType, toType)
 import Language.Haskell.Liquid.Types.RTypeOp (rFun)
 import qualified GHC.Builtin.Types as Ghc
+import qualified GHC.Core.Class as Ghc
+import qualified GHC.Core.Predicate as Ghc
 import qualified GHC.Core.Type as Ghc
 import qualified GHC.Hs as Ghc
+import qualified GHC.LanguageExtensions.Type as Ghc
+import qualified GHC.Rename.Expr as Ghc
+import qualified GHC.Tc.Gen.Expr as Ghc
+import qualified GHC.Tc.Solver as Ghc
+import qualified GHC.Tc.Utils.TcType as Ghc
+import qualified GHC.Tc.Zonk.Type as Ghc
+import qualified GHC.Types.Var.Set as Ghc
 import qualified GHC.Data.Strict as Strict
 import qualified GHC.Plugins as Ghc
 import qualified GHC.Tc.Types.Evidence as Ghc
-import GHC.Tc.Utils.Monad (TcM, discardConstraints, discardWarnings, tryTcDiscardingErrs)
+import GHC.Tc.Utils.Monad
+  (TcM, discardConstraints, discardWarnings,
+   failIfErrsM, setXOptM, tryTcDiscardingErrs)
 import GHC.Types.Var (isTyVar)
 import GHC.Types.Name (getOccString)
 -- import Debug.Trace (trace)
@@ -289,22 +301,8 @@ type PredicateTypes = IM.IntMap [Ghc.Type]
 -- cannot be encoded or typechecked as a Haskell query keeps its original form.
 annotatePredicateTypes
   :: M.Map F.Symbol Ghc.Var -> M.Map F.Symbol Ghc.Type -> SpecType -> StateT PredicateTypes TcM SpecType
-annotatePredicateTypes globals localTypes = go [] M.empty
+annotatePredicateTypes globals localTypes = traversePredicates annotate
   where
-    go tyVars scope = \case
-      RAllT binder@(RTVar (RTV tv) _) body refinement ->
-        RAllT binder <$> go (tv : tyVars) scope body <*> pure refinement
-      RAllP binder body -> RAllP binder <$> go tyVars scope body
-      RFun x info argument result refinement ->
-        RFun x info <$> go tyVars scope argument
-          <*> go tyVars (M.insert x argument scope) result <*> pure refinement
-      ty@(RVar tv refinement) ->
-        RVar tv <$> annotate tyVars scope ty refinement
-      ty@(RApp tc args props refinement) ->
-        RApp tc <$> traverse (go tyVars scope) args <*> pure props
-          <*> annotate tyVars scope ty refinement
-      ty -> pure ty
-
     annotate tyVars scope valueType (MkUReft (F.Reft (value, predicate)) props) = do
       predicate' <- annotatePredicate tyVars (M.insert value valueType scope) predicate
       pure $ MkUReft (F.Reft (value, predicate')) props
@@ -317,13 +315,13 @@ annotatePredicateTypes globals localTypes = go [] M.empty
       case runStateT (walkPredicate True (const (lift Nothing)) (tag candidate) predicate) IM.empty of
         Just (query, sites) | not (IM.null sites) -> do
           let usedScope = M.filterWithKey (\x _ -> x `HS.member` free) bindings
-              localNames = M.mapWithKey (\x _ -> Ghc.mkVarUnqual (Ghc.fsLit (F.symbolString x))) usedScope
-              queryType = foldr (\tv result -> RAllT (makeRTVar (RTV tv)) result mempty)
-                (M.foldrWithKey rFun (ofType Ghc.boolTy) usedScope) (nub (tyVars ++ freeTypeVars usedScope))
-              body = fixExprToHsExprWith (variable localNames sites) query
-              lambda = foldr (\name -> Ghc.mkHsLam (Ghc.noLocA [Ghc.nlVarPat name])) body localNames
-              typedQuery = Ghc.noLocA $ Ghc.ExprWithTySig Ghc.noAnn lambda
-                (Ghc.hsTypeToHsSigWcType $ specTypeToLHsType queryType)
+              variable resolve sym
+                | Just key <- stripPrefix sitePrefix (F.symbolString sym) >>= readMaybe =
+                    case IM.lookup key sites of
+                      Just original -> Ghc.L (Ghc.noAnnSrcSpan (siteSpan key)) (Ghc.unLoc (resolve original))
+                      Nothing -> resolve sym
+                | otherwise = resolve sym
+              typedQuery = predicateQuery id globals (nub (tyVars ++ freeTypeVars usedScope)) usedScope variable query
           inferred <- lift $ tryTcDiscardingErrs (pure IM.empty) $
             discardConstraints $ discardWarnings $ GM.withWiredIn $
               collectTypeApps <$> GM.typecheckPredicateQuery typedQuery
@@ -360,13 +358,107 @@ annotatePredicateTypes globals localTypes = go [] M.empty
           pure $ F.EVar (F.symbol (sitePrefix ++ show i))
       | otherwise = pure (F.EVar x)
 
-    variable localNames sites sym
-      | Just key <- stripPrefix sitePrefix (F.symbolString sym) >>= readMaybe
-      , Just original <- IM.lookup key sites =
-          Ghc.L (Ghc.noAnnSrcSpan (siteSpan key)) (Ghc.unLoc (varExpr localNames original))
-      | otherwise = varExpr localNames sym
+    sitePrefix = "$lavaPredicateOccurrence"
 
-    varExpr localNames sym
+-- | Separate the leading class arguments from a function specification,
+-- keeping its type-variable binders around the ordinary arguments and result.
+splitFunctionContext :: Id -> SpecType -> ([Calc.ClassConstraint], SpecType)
+splitFunctionContext modId = go
+  where
+    go :: SpecType -> ([Calc.ClassConstraint], SpecType)
+    go (RAllT binder body reft) = fmap (\body' -> RAllT binder body' reft) (go body)
+    go (RAllP binder body) = fmap (RAllP binder) (go body)
+    go (RFun _ _ arg body _)
+      | isClassType arg
+      , Just (cls, args) <- Ghc.getClassPredTys_maybe (toType False arg) =
+          let (context, body') = go body in (translateClass modId cls args : context, body')
+    go ty = ([], ty)
+
+translateClass :: Id -> Ghc.Class -> [Ghc.Type] -> Calc.ClassConstraint
+translateClass modId cls args =
+  Calc.ClassConstraint (getOccString (Ghc.className cls)) (map translate args)
+  where
+    translate = transType IM.empty modId (ConstrArgsCtx Nothing []) . ofType
+
+-- | Infer the Haskell class context of a specification's refinements. The
+-- wildcard opens the context for inference while keeping the types of the
+-- operands tied to the signature's named type parameters.
+inferPredicateContext :: Id -> M.Map F.Symbol Ghc.Var -> SpecType -> TcM [Calc.ClassConstraint]
+inferPredicateContext modId globals ty = nub <$> execWriterT (traversePredicates collect ty)
+  where
+    collect tyVars scope valueType reft@(MkUReft (F.Reft (value, predicate)) _) = do
+      mapM_ (inferClause tyVars (M.insert value valueType scope)) (F.conjuncts predicate)
+      pure reft
+    inferClause tyVars scope clause
+      | not (null tyVars)
+      , Just query <- walkPredicate True (const Nothing) (Just . F.EVar) clause
+      , let usedScope = M.filterWithKey (\sym _ -> sym `HS.member` F.syms clause) scope
+      , any (not . Ghc.isEmptyVarSet . Ghc.tyCoVarsOfType . toType False) usedScope = do
+          let expr = predicateQuery openContext globals tyVars usedScope id query
+          constraints <- lift $ tryTcDiscardingErrs (pure []) $
+            discardWarnings $ discardConstraints $ setXOptM Ghc.PartialTypeSignatures $
+              GM.withWiredIn $ do
+                (renamed, _) <- Ghc.rnLExpr expr
+                failIfErrsM
+                ((_, sigma), wanted) <- Ghc.captureTopConstraints (Ghc.tcInferSigma renamed)
+                _ <- Ghc.simplifyTop wanted
+                failIfErrsM
+                (_, theta, _) <- Ghc.tcSplitSigmaTy <$> Ghc.zonkTcTypeToType sigma
+                pure [translateClass modId cls args
+                     | Just (cls, args) <- map Ghc.getClassPredTys_maybe theta]
+          tell constraints
+      | otherwise = pure ()
+    openContext :: Ghc.LHsType Ghc.GhcPs -> Ghc.LHsType Ghc.GhcPs
+    openContext (Ghc.L loc (Ghc.HsForAllTy ext (Ghc.HsForAllInvis ann vars) inner)) =
+      let (extra, body) = collectForalls inner
+       in Ghc.L loc (Ghc.HsForAllTy ext (Ghc.HsForAllInvis ann (vars ++ extra)) (wildcardContext body))
+    openContext body = wildcardContext body
+    -- GHC recognizes the extra-constraints wildcard in the outer context.
+    -- The SpecType encoder gives each binder its own forall, so group them.
+    collectForalls :: Ghc.LHsType Ghc.GhcPs
+      -> ([Ghc.LHsTyVarBndr Ghc.Specificity Ghc.GhcPs], Ghc.LHsType Ghc.GhcPs)
+    collectForalls (Ghc.L _ (Ghc.HsForAllTy _ (Ghc.HsForAllInvis _ vars) inner)) =
+      let (extra, body) = collectForalls inner in (vars ++ extra, body)
+    collectForalls body = ([], body)
+    wildcardContext :: Ghc.LHsType Ghc.GhcPs -> Ghc.LHsType Ghc.GhcPs
+    wildcardContext body = Ghc.noLocA $ Ghc.HsQualTy Ghc.noExtField
+      (Ghc.noLocA [Ghc.noLocA (Ghc.HsWildCardTy Ghc.noAnn)]) body
+
+traversePredicates
+  :: Applicative m
+  => ([Ghc.TyVar] -> M.Map F.Symbol SpecType -> SpecType -> UReft -> m UReft)
+  -> SpecType -> m SpecType
+traversePredicates visit = go [] M.empty
+  where
+    go tyVars scope = \case
+      RAllT binder@(RTVar (RTV tv) _) body refinement ->
+        RAllT binder <$> go (tyVars ++ [tv]) scope body <*> pure refinement
+      RAllP binder body -> RAllP binder <$> go tyVars scope body
+      RFun x info argument result refinement ->
+        RFun x info <$> go tyVars scope argument
+          <*> go tyVars (M.insert x argument scope) result <*> pure refinement
+      ty@(RVar tv refinement) ->
+        RVar tv <$> visit tyVars scope ty refinement
+      ty@(RApp tc args props refinement) ->
+        RApp tc <$> traverse (go tyVars scope) args <*> pure props
+          <*> visit tyVars scope ty refinement
+      ty -> pure ty
+
+predicateQuery
+  :: (Ghc.LHsType Ghc.GhcPs -> Ghc.LHsType Ghc.GhcPs)
+  -> M.Map F.Symbol Ghc.Var -> [Ghc.TyVar] -> M.Map F.Symbol SpecType
+  -> ((F.Symbol -> Ghc.LHsExpr Ghc.GhcPs) -> F.Symbol -> Ghc.LHsExpr Ghc.GhcPs)
+  -> F.Expr -> Ghc.LHsExpr Ghc.GhcPs
+predicateQuery qualify globals tyVars scope locate predicate =
+  Ghc.noLocA $ Ghc.ExprWithTySig Ghc.noAnn lambda
+    (Ghc.hsTypeToHsSigWcType $ qualify $ specTypeToLHsType queryType)
+  where
+    localNames = M.mapWithKey (\x _ -> Ghc.mkVarUnqual (Ghc.fsLit (F.symbolString x))) scope
+    queryType = foldr (\tv result -> RAllT (makeRTVar (RTV tv)) result mempty)
+      (M.foldrWithKey rFun (ofType Ghc.boolTy) scope) tyVars
+    body = fixExprToHsExprWith (locate variable) predicate
+    lambda = foldr (\name -> Ghc.mkHsLam (Ghc.noLocA [Ghc.nlVarPat name])) body localNames
+    variable sym
       | Just rdr <- M.lookup sym localNames = Ghc.nlHsVar rdr
       | Just var <- M.lookup sym globals = Ghc.nlHsVar $ Ghc.Exact $
           maybe (Ghc.getName var) Ghc.dataConName (Ghc.isDataConId_maybe var)
@@ -374,8 +466,6 @@ annotatePredicateTypes globals localTypes = go [] M.empty
       | sym == F.symbol "True" = Ghc.nlHsVar (Ghc.Exact (Ghc.dataConName Ghc.trueDataCon))
       | sym == F.symbol "False" = Ghc.nlHsVar (Ghc.Exact (Ghc.dataConName Ghc.falseDataCon))
       | otherwise = fixExprToHsExpr HS.empty (F.EVar sym)
-
-    sitePrefix = "$lavaPredicateOccurrence"
 
 -- | Walk the expression forms supported by the predicate exporter. The query
 -- uses LiquidHaskell's wired-in logical equality, including for disequality.

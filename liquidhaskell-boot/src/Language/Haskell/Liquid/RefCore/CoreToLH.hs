@@ -20,11 +20,11 @@ import Text.PrettyPrint.HughesPJClass hiding (first)
 
 import Debug.Trace (trace)
 import GHC.Core
-import GHC.Core.Type (splitTyConApp_maybe)
-import GHC.Core.Utils (exprType)
+import GHC.Core.Predicate (isClassPred)
+import GHC.Core.Type (splitPiTys, splitTyConApp_maybe)
 import GHC.Types.Literal
 import GHC.Types.Name (getSrcSpan)
-import GHC.Types.Var (Var)
+import GHC.Types.Var (Var, varType)
 import GHC.Utils.Outputable (ppr, showSDocUnsafe)
 import           Language.Haskell.Liquid.GHC.Misc (isDataConId)
 import           Language.Haskell.Liquid.Types.RType (SpecType)
@@ -159,7 +159,7 @@ instance Pretty AppHead where
 flattenCoreApp :: Id -> ExtractionTypes -> Id -> CoreExpr -> (Calc.Expr -> Calc.Expr, (AppHead, [CalcArg]))
 flattenCoreApp modId infTypes f e =
   let (hd, args) = apps e
-      (letBindersArgs, sArgs) = first (foldr (.) id) . unzip $ map transArg args
+      (letBindersArgs, sArgs) = first (foldr (.) id) . unzip $ map transArg (termArgs appHd args)
       (letBinderHd, appHd) =
         case hd of
           Var name -> (id, VarHead headSym)
@@ -170,6 +170,16 @@ flattenCoreApp modId infTypes f e =
           _ -> second ReftHead . extractLets $ trans modId infTypes f hd
    in (letBinderHd . letBindersArgs, (appHd, sArgs))
   where
+    -- Generic calls use the implicit class context on their declarations.
+    -- Primitive operators and proof combinators still recognize Core evidence.
+    termArgs (VarHead (HGeneric _)) = filter keep
+      where
+        -- Use the head's pre-existing type. The extraction copy can have
+        -- marked type applications that GHC's exprType cannot inspect.
+        keep arg = case collectArgsTicks (const True) arg of
+          (Var v, _, _) -> not (isClassPred (snd (splitPiTys (varType v))))
+          _ -> True
+    termArgs _ = id
     -- Flattens an application
     apps :: CoreExpr -> (CoreExpr, [CoreExpr])
     apps (App tm1 tm2) = second (++ [tm2]) $ apps tm1
@@ -246,7 +256,7 @@ trans modId _ _ (Var n)
   where
     strippedName = stripLegalName modId $ show n
 trans modId infTypes f app@App {} = transApp modId infTypes f app
-trans modId infTypes f (Case e _ _ alts) = transCase modId infTypes f e alts
+trans modId infTypes f (Case e binder _ alts) = transCase modId infTypes f e binder alts
 trans modId infTypes f (Let bind e) = transLet modId infTypes f bind e
 trans modId infTypes f (Tick _ e) = trans modId infTypes f e
 trans _ _ _ (Lit lit) = Calc.Reft $ transLit lit
@@ -262,10 +272,10 @@ transApp modId infTypes f app = letBinders $ transFlattenedApp appHead sArgs
     (letBinders, (appHead, sArgs)) = flattenCoreApp modId infTypes f app
 
 -- | Translate case expressions
-transCase :: Id -> ExtractionTypes -> Id -> CoreExpr -> [CoreAlt] -> Calc.Expr
-transCase modId infTypes f e [] = trans modId infTypes f e
+transCase :: Id -> ExtractionTypes -> Id -> CoreExpr -> Var -> [CoreAlt] -> Calc.Expr
+transCase modId infTypes f e _ [] = trans modId infTypes f e
 -- TODO: we now support match on simple terms, so change mkCase to support it
-transCase modId infTypes f e alts = mkCaseExpr eT
+transCase modId infTypes f e binder alts = mkCaseExpr eT
   where
     mkCaseExpr (Calc.Reft (Calc.Var (Calc.TermVar x' _ _))) = mkCase f x' typeArgs branches
     mkCaseExpr (Calc.Reft {}) = Calc.Let y Nothing eT (mkCase f y typeArgs branches)
@@ -273,7 +283,7 @@ transCase modId infTypes f e alts = mkCaseExpr eT
     eT = trans modId infTypes f e
     y = "x_" ++ hashName eT
     branches = map (altToClause modId infTypes f) alts
-    typeArgs = case splitTyConApp_maybe (exprType e) of
+    typeArgs = case splitTyConApp_maybe (varType binder) of
       Just (_, args) -> map (SLH.transType mempty modId (SLH.ConstrArgsCtx Nothing []) . ofType) args
       Nothing -> []
 
@@ -336,7 +346,9 @@ altToClause modId infTypes f (Alt con bs e) =
 --
 -- > flattenFun(λx1. λx2.…λxn.e) = λx1…xn.trans(e)
 flattenFun :: Id -> ExtractionTypes -> Id -> CoreExpr -> ([Id], Calc.Expr)
-flattenFun modId infTypes f (Lam b e) = first ((stripLegalName modId . show) b :) $ flattenFun modId infTypes f e
+flattenFun modId infTypes f (Lam b e)
+  | isId b && isClassPred (varType b) = flattenFun modId infTypes f e
+  | otherwise = first ((stripLegalName modId . show) b :) $ flattenFun modId infTypes f e
 flattenFun modId infTypes f e = ([], trans modId infTypes f e)
 
 {- The following is based on code liquidhaskell-boot Transforms/CoreToLogic -}

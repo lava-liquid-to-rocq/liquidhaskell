@@ -21,8 +21,8 @@ where
 
 import Control.Monad (filterM)
 import Data.Bifunctor (first)
-import Data.List (sortOn)
-import Data.Set (fromList)
+import Data.List (nub, sortOn)
+import Data.Set (fromList, isSubsetOf)
 import Data.Tuple.Extra (snd3, thd3)
 -- import Debug.Trace (trace)
 import GHC.Types.Name (getOccString)
@@ -47,7 +47,9 @@ data PData = PData
   { -- | refined types of data constructors
     pdCtors :: [(Var, F.Located LhLib.SpecType)],
     -- | refined types of type constructors
-    pdTyCons :: [LhLib.TyConP]
+    pdTyCons :: [LhLib.TyConP],
+    -- | Class requirements of individual constructor refinements.
+    pdCtorContexts :: [(Var, [Calc.ClassConstraint])]
   }
 
 -- , [LhLib.Located DataCon], [F.DataDecl]) -- more data type info, in case they are needed
@@ -56,7 +58,7 @@ parseToSpecPair modId (v, F.Loc _ _ spec) = (stripLegalName modId $ show (varNam
 
 -- | Parse refined type constructors into Calculus declarations
 parsePData :: SLH.PredicateTypes -> Id -> PData -> [Calc.Decl]
-parsePData predicateTypes modId (PData cs typConstrs) =
+parsePData predicateTypes modId (PData cs typConstrs contexts) =
   {- trace ("parsePData " ++ modId ++ "\n("++show constrs++", "++show typConstrs++")") $ -}
   map mkData (filter (not . isBuiltinDatatype . fst) typeNames)
   where
@@ -82,12 +84,27 @@ parsePData predicateTypes modId (PData cs typConstrs) =
     isConstrOf typeName (Calc.TC n _) = n == typeName
     isConstrOf _ (Calc.Builtin _; Calc.TyVar _) = False
     -- Assemble typeName and the corresponding translated branches
-    mkData (typeName, vars) = Calc.Data typeName vars (sortOn fst (getConstrs typeName))
+    byName = [(stripLegalName modId (show (varName v)), ctx) | (v, ctx) <- contexts]
+    mkData (typeName, vars) = Calc.Data typeName vars (nub (concatMap classContext branches)) branches
+      where
+        branches = sortOn fst (getConstrs typeName)
+        classContext (ctor, tp) =
+          let (_, _, (_, result, _)) = Calc.arrs tp
+              instantiation = case result of
+                Calc.TC _ args ->
+                  [(Calc.Rename param, v) | (param, Calc.RefType _ (Calc.TyVar v) _) <- zip vars args]
+                _ -> []
+              rename (Calc.ClassConstraint cls args) =
+                Calc.ClassConstraint cls (map (Calc.substs instantiation) args)
+              -- The datatype context can bind only parameters of the result.
+              mentionsOnlyParameters (Calc.ClassConstraint _ args) =
+                Calc.freeVars args `isSubsetOf` fromList (map snd instantiation)
+           in map rename (filter mentionsOnlyParameters (maybe [] id (lookup ctor byName)))
 
 -- ** translating the intermediate data structures to 'Calc.Decl's
 
 -- | combine the defs and lemmas into a list of 'Calc.Decl' and sort them in dependency order
-combineDefsAndLemmas :: [(Def, Maybe Calc.RefType, Bool)] -> [Calc.Decl]
+combineDefsAndLemmas :: [(Def, Maybe ([Calc.ClassConstraint], Calc.RefType), Bool)] -> [Calc.Decl]
 combineDefsAndLemmas = map parseDef
 
 -- | compute the file path of the module with given name
@@ -112,11 +129,15 @@ isLemma = (== "()") . typeName . snd3 . thd3 . Calc.arrs
     typeName (Calc.TC n _) = n
     typeName (Calc.TyVar α) = α
 
-parseDef :: (Def, Maybe Calc.RefType, Bool) -> Calc.Decl
-parseDef (Def dname args body _, Just sig, b) =
-  Calc.Definition dname fullTp body b
+parseDef :: (Def, Maybe ([Calc.ClassConstraint], Calc.RefType), Bool) -> Calc.Decl
+parseDef (Def dname args body _, Just (context, sig), b) =
+  Calc.Definition dname (map renameClass context) fullTp body b
   where
     sigRenamed = Calc.renameParams args sig
+    (originalTyArgs, _, _) = Calc.arrs sig
+    renames = zip (map Calc.Rename sigTyArgs) originalTyArgs
+    renameClass (Calc.ClassConstraint cls types) =
+      Calc.ClassConstraint cls (map (Calc.substs renames) types)
     (sigTyArgs, sigArgs, sRes) = signatureToArgsRet sigRenamed
     fullTp = Calc.mkArrows (sigTyArgs, zip argsNoTyVar sigArgs, retTp)
     -- argsNoTyVar are the names added on the dependent arrows
