@@ -162,7 +162,7 @@ flattenCoreApp modId infTypes f e =
       (letBindersArgs, sArgs) = first (foldr (.) id) . unzip $ map transArg args
       (letBinderHd, appHd) =
         case hd of
-          Var name -> trace ("type of " ++ show name ++ " = " ++ show tphd) (id, VarHead headSym)
+          Var name -> (id, VarHead headSym)
             where
               tphd = SLH.transType (predicateTypesOf infTypes) "" (SLH.ConstrArgsCtx Nothing []) <$> binderType infTypes name
               headSym = case classifyHead . stripLegalName modId $ show name of
@@ -243,9 +243,7 @@ trans :: (CoreBinder b) => Id -> ExtractionTypes -> Id -> Expr b -> Calc.Expr
 trans modId _ _ (Var n)
   | M.member strippedName SLH.builtinDCs = Calc.Reft $ transName strippedName
   | isDataConId n = Calc.Reft $ Calc.DC strippedName
-  | otherwise =
-      -- trace ("VAR: " ++ show n ++ " -> " ++ strippedName ++ " isDC=" ++ show (isDataConId n)) $
-      Calc.Reft $ transName strippedName
+  | otherwise = Calc.Reft $ transName strippedName
   where
     strippedName = stripLegalName modId $ show n
 trans modId infTypes f app@App {} = transApp modId infTypes f app
@@ -319,8 +317,8 @@ binderType (ExtractionTypes _ (AI infTypes) _) x =
   case HM.lookup (getSrcSpan x) infTypes of
     Just [(Just qualifName, tp)] ->
       return $ assert (Text.unpack (snd $ Text.breakOnEnd (Text.singleton '.') qualifName) == show x) tp
-    Just ann -> trace ("For " ++ show x ++ ", found: " ++ show ann) Nothing
-    _ -> trace ("Type annotation for " ++ show x ++ " not found.") Nothing
+    Just ann -> Nothing
+    _ -> Nothing
 
 -- | Straightforward translation of Haskell cases
 altToClause :: (CoreBinder b) => Id -> ExtractionTypes -> Id -> Alt b -> Branch
@@ -337,7 +335,6 @@ altToClause modId infTypes f (Alt con bs e) =
 --
 -- > flattenFun(λx1. λx2.…λxn.e) = λx1…xn.trans(e)
 flattenFun :: (CoreBinder b) => Id -> ExtractionTypes -> Id -> Expr b -> ([Id], Calc.Expr)
-flattenFun _ _ f _ | trace ("Translatating " ++ f) False = undefined
 flattenFun modId infTypes f (Lam b e) = first ((stripLegalName modId . show) b :) $ flattenFun modId infTypes f e
 flattenFun modId infTypes f e = ([], trans modId infTypes f e)
 
