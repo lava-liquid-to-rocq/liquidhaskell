@@ -14,6 +14,7 @@
 
 module Language.Haskell.Liquid.UX.Annotate
   ( mkOutput
+  , mkOutputWithSolvedAnnots
   , annotate
   , tokeniseWithLoc
   , annErrors
@@ -75,22 +76,27 @@ import           Language.Haskell.Liquid.Types.Types
 -- import           Language.Haskell.Liquid.Types.Specifications
 
 
--- | @output@ creates the pretty printed output
--- NOTE: for Refcore, we want to get the inferred types before they get printed to Doc
---------------------------------------------------------------------------------------------
+-- | Build the output and the annotations used for display.
 mkOutput :: Config -> ErrorResult -> FInfo a -> FixDelayedSolution -> AnnInfo (Annot SpecType) -> (Output Doc, AnnInfo SpecType)
---------------------------------------------------------------------------------------------
-mkOutput cfg res si sol anna
+mkOutput cfg res si sol anna = (out, tidySpecType Lossy <$> solved)
+  where
+    (out, solved) = mkOutputWithSolvedAnnots cfg res si sol anna
+
+-- | RefCore receives the solved annotations before display tidying drops
+-- qualifiers and temporary binders needed to query GHC.
+mkOutputWithSolvedAnnots :: Config -> ErrorResult -> FInfo a -> FixDelayedSolution -> AnnInfo (Annot SpecType) -> (Output Doc, AnnInfo SpecType)
+mkOutputWithSolvedAnnots cfg res si sol anna
   = (O { o_vars   = Nothing
       -- , o_errors = []
       , o_types  = toDoc <$> annTy
       , o_templs = toDoc <$> annTmpl
       , o_bots   = mkBots    annTy
       , o_result = res
-      }, annTy)
+      }, solvedAnnotations)
   where
     annTmpl      = closeAnnots anna
-    annTy        = tidySpecType Lossy <$> applySolution si sol annTmpl
+    solvedAnnotations = applySolution si sol annTmpl
+    annTy        = tidySpecType Lossy <$> solvedAnnotations
     toDoc        = rtypeDoc tidy
     tidy         = if shortNames cfg then Lossy else Full
 

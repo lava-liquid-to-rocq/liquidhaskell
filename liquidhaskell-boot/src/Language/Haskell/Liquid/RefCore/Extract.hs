@@ -39,7 +39,7 @@ import           Language.Haskell.Liquid.RefCore.Names (Id)
 import qualified Language.Haskell.Liquid.RefCore.Calculus as Calc
 import qualified Language.Haskell.Liquid.RefCore.CoreToLH as CLH
 import           Language.Haskell.Liquid.RefCore.Parse
-import           Language.Haskell.Liquid.RefCore.Simplify (prepareBind)
+import           Language.Haskell.Liquid.RefCore.Simplify (localBinders, normalizeType, prepareBind)
 import qualified Language.Haskell.Liquid.RefCore.SpecToLH as SLH
 import           Language.Haskell.Liquid.UX.Config (dumpNormalizedCore, getConfig)
 
@@ -79,7 +79,8 @@ extractCalculus sinfo = do
         source = Specs.giSrc (s_targetInfo sinfo)
         globals = Specs.giDefVars source ++ Specs.giImpVars source ++ Specs.giUseVars source
           ++ Specs.gsDataConIds (Specs.gsName targetSpec) ++ map fst allSpecs
-        annotate = SLH.annotatePredicateTypes (M.fromList [(F.symbol v, v) | v <- globals])
+        localTypes = M.fromList [(F.symbol v, varType v) | bind <- pb_binds pb, v <- localBinders bind, isNonCoVarId v]
+        annotate = SLH.annotatePredicateTypes (M.fromList [(F.symbol v, v) | v <- globals]) localTypes
         annotateData pd = (\ctors -> pd { pdCtors = ctors }) <$> traverse (traverse (traverse annotate)) (pdCtors pd)
         AI annotations = s_infTypes sinfo
         adts = Specs.gsADTs (Specs.gsName targetSpec)
@@ -91,7 +92,7 @@ extractCalculus sinfo = do
         datatypes <- annotateData pdata
         signatures <- traverse (traverse (traverse annotate)) $ filter (varFromModule modName . fst) allSpecs
         pure (modName, datatypes, signatures)
-      infTypes <- traverse (traverse (traverse annotate)) annotations
+      infTypes <- traverse (traverse (traverse (annotate . normalizeType adts M.empty))) annotations
       preparedBinds <- forM (filter (not . isIgnoredBind) (pb_binds pb)) $ \bind -> do
         let (prepared, typeApps) = prepareBind adts (s_typeApps sinfo) bind
         (,) prepared <$> traverse (traverse (traverse annotate)) typeApps

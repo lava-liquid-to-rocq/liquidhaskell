@@ -31,6 +31,7 @@ import           Liquid.GHC.API            as Ghc hiding
   (L, get, line, sourceName, showPpr, panic, showSDoc)
 import qualified Liquid.GHC.API            as Ghc (GenLocated (L))
 import           GHC.Hs (GhcTc)
+import           GHC.Tc.Solver (simplifyTop)
 
 
 import           Data.Char                                  (isDigit, isLower, isSpace, isUpper)
@@ -778,9 +779,7 @@ elabRnExpr rdr_expr = do
         -- ticks. We use the more conservative `collectArgs` for now.
         return $ fst $ Ghc.collectArgs $ inlineEvidenceLets e
 
--- | Typecheck and zonk a Haskell query. RefCore reads the inferred
--- 'WpTyApp' wrappers from the result. 'elabRnExpr' also uses this helper
--- and then desugars the expression to Core.
+-- | Typecheck and zonk a Haskell expression for elaboration to Core.
 typecheckRnExpr :: LHsExpr GhcPs -> TcRn (LHsExpr GhcTc)
 typecheckRnExpr rdr_expr = do
     (rn_expr, _fvs) <- rnLExpr rdr_expr
@@ -805,6 +804,18 @@ typecheckRnExpr rdr_expr = do
     -- Reintroduce the solved evidence before desugaring. In particular, this
     -- makes dictionary and superclass-selector bindings available.
     zonkTopLExpr (mkHsDictLet evbs tc_expr)
+
+-- | Typecheck a RefCore predicate query against its complete signature.
+-- Solve and default residual constraints before zonking so an otherwise
+-- unconstrained numeric literal gets a numeric type rather than ZonkAny.
+typecheckPredicateQuery :: LHsExpr GhcPs -> TcRn (LHsExpr GhcTc)
+typecheckPredicateQuery rdrExpr = do
+    (rnExpr, _) <- rnLExpr rdrExpr
+    failIfErrsM
+    ((tcExpr, _), wanted) <- captureTopConstraints (tcInferRho rnExpr)
+    evidence <- simplifyTop wanted
+    failIfErrsM
+    zonkTopLExpr (mkHsDictLet (EvBinds evidence) tcExpr)
 
 -- | inlineEvidenceLets will check traverse a Core expression and inline
 --   the definition of let bindings which serve as evidence variables.

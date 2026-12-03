@@ -36,7 +36,7 @@ import           Language.Haskell.Liquid.GHC.Misc (showCBs, ignoreCoreBinds) -- 
 import           Language.Haskell.Liquid.Constraint.Generate
 import           Language.Haskell.Liquid.Constraint.ToFixpoint
 import           Language.Haskell.Liquid.Constraint.Types
-import           Language.Haskell.Liquid.UX.Annotate (mkOutput)
+import           Language.Haskell.Liquid.UX.Annotate (mkOutputWithSolvedAnnots)
 import qualified Language.Haskell.Liquid.Termination.Structural as ST
 import qualified Language.Haskell.Liquid.GHC.Misc          as GM
 import           Liquid.GHC.API as GHC hiding (text, vcat, ($+$), (<+>))
@@ -48,7 +48,7 @@ checkTargetInfo :: TargetInfo -> IO (Output Doc, AnnInfo SpecType)
 --------------------------------------------------------------------------------
 checkTargetInfo info = do
   (out, infTypes, _) <- checkTargetInfoWithRefCore info
-  pure (out, infTypes)
+  pure (out, tidySpecType F.Lossy <$> infTypes)
 
 -- The additional result is consumed only by the RefCore exporter. Keep the
 -- original checking and annotation interface for other callers.
@@ -161,7 +161,7 @@ solveCs cfg tgt cgi info names = do
                                  `addErrors` makeFailUseErrors (S.toList failBs) (giCbs $ giSrc info)
   let lErrors       = applySolution finfo sol <$> logErrors cgi
   let resModel      = resModel' `addErrors` (e2u cfg <$> lErrors)
-  let (out0, infTypes) = mkOutput cfg resModel finfo sol (annotMap cgi)
+  let (out0, infTypes) = mkOutputWithSolvedAnnots cfg resModel finfo sol (annotMap cgi)
   -- Export solved arguments before the lossy source-annotation cleanup.
   let typeApps = applySolution finfo sol <$> refCoreTypeApps cgi
   return (out0 { o_vars    = names    } { o_result  = resModel }, infTypes, typeApps)

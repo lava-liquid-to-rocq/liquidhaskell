@@ -288,8 +288,8 @@ type PredicateTypes = IM.IntMap [Ghc.Type]
 -- refinements, for example @length {α} xs@ in EqList. A predicate that
 -- cannot be encoded or typechecked as a Haskell query keeps its original form.
 annotatePredicateTypes
-  :: M.Map F.Symbol Ghc.Var -> SpecType -> StateT PredicateTypes TcM SpecType
-annotatePredicateTypes globals = go [] M.empty
+  :: M.Map F.Symbol Ghc.Var -> M.Map F.Symbol Ghc.Type -> SpecType -> StateT PredicateTypes TcM SpecType
+annotatePredicateTypes globals localTypes = go [] M.empty
   where
     go tyVars scope = \case
       RAllT binder@(RTVar (RTV tv) _) body refinement ->
@@ -305,11 +305,18 @@ annotatePredicateTypes globals = go [] M.empty
           <*> annotate tyVars scope ty refinement
       ty -> pure ty
 
-    annotate tyVars scope valueType reft@(MkUReft (F.Reft (value, predicate)) props) =
+    annotate tyVars scope valueType (MkUReft (F.Reft (value, predicate)) props) = do
+      predicate' <- annotatePredicate tyVars (M.insert value valueType scope) predicate
+      pure $ MkUReft (F.Reft (value, predicate')) props
+
+    -- Solver predicates can mix Haskell expressions with Fixpoint-only
+    -- symbols. Recover arguments for each independently checkable conjunct.
+    annotatePredicate tyVars scope (F.PAnd clauses) =
+      F.PAnd <$> traverse (annotatePredicate tyVars scope) clauses
+    annotatePredicate tyVars scope predicate =
       case runStateT (walkPredicate True (const (lift Nothing)) (tag candidate) predicate) IM.empty of
         Just (query, sites) | not (IM.null sites) -> do
-          let free = F.syms predicate
-              usedScope = M.filterWithKey (\x _ -> x `elem` free) bindings
+          let usedScope = M.filterWithKey (\x _ -> x `HS.member` free) bindings
               localNames = M.mapWithKey (\x _ -> Ghc.mkVarUnqual (Ghc.fsLit (F.symbolString x))) usedScope
               queryType = foldr (\tv result -> RAllT (makeRTVar (RTV tv)) result mempty)
                 (M.foldrWithKey rFun (ofType Ghc.boolTy) usedScope) (nub (tyVars ++ freeTypeVars usedScope))
@@ -319,7 +326,7 @@ annotatePredicateTypes globals = go [] M.empty
                 (Ghc.hsTypeToHsSigWcType $ specTypeToLHsType queryType)
           inferred <- lift $ tryTcDiscardingErrs (pure IM.empty) $
             discardConstraints $ discardWarnings $ GM.withWiredIn $
-              collectTypeApps <$> GM.typecheckRnExpr typedQuery
+              collectTypeApps <$> GM.typecheckPredicateQuery typedQuery
           let record x
                 | candidate x = do
                     i <- get
@@ -332,10 +339,12 @@ annotatePredicateTypes globals = go [] M.empty
                       _ -> pure (F.EVar x)
                 | otherwise = pure (F.EVar x)
           (predicate', _) <- runStateT (walkPredicate False pure record predicate) 1
-          pure $ MkUReft (F.Reft (value, predicate')) props
-        _ -> pure reft
+          pure predicate'
+        _ -> pure predicate
       where
-        bindings = M.insert value valueType scope
+        free = F.syms predicate
+        bindings = scope `M.union` M.fromList
+          [(x, ofType ty) | x <- HS.toList free, Just ty <- [M.lookup x localTypes]]
         candidate x = maybe False (not . null . fst . Ghc.splitForAllTyCoVars) $
           case M.lookup x bindings of
             Just ty -> Just (toType False ty)
@@ -476,5 +485,6 @@ builtinTCs =
     [ ("Integer", Calc.Builtin Calc.Integer),
       ("Int", Calc.Builtin Calc.Integer),
       ("Float", Calc.Builtin Calc.Double),
+      ("Double", Calc.Builtin Calc.Double),
       ("()", Calc.unitTp)
     ]

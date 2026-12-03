@@ -2,9 +2,10 @@
 {-# OPTIONS_GHC -Wall #-}
 
 module Language.Haskell.Liquid.RefCore.Simplify
-  ( prepareBind, typeAppMarker
+  ( prepareBind, typeAppMarker, localBinders, normalizeType
   ) where
 
+import Control.Applicative ((<|>))
 import Control.Monad.State.Strict
 import Data.List (find, isPrefixOf, nub, stripPrefix)
 import qualified Data.HashSet as Set
@@ -25,7 +26,7 @@ import Language.Haskell.Liquid.Types.RType (SpecType)
 import Language.Haskell.Liquid.Types.RTypeOp (mapExprReft)
 import GHC.Types.Var
 -- needed for Show Var instance
-import Language.Haskell.Liquid.GHC.Misc ()
+import Language.Haskell.Liquid.GHC.Misc (isPredExpr)
 
 import Language.Haskell.Liquid.RefCore.Misc (TypeApplications, showStripped, typeAppSite)
 
@@ -73,7 +74,8 @@ prepareBind dataDecls solved bind =
       let inline = isANFVar var
           symbol = F.symbol var
           terms = if inline then M.insert var rhs' (inlinedTerms scope) else M.delete var (inlinedTerms scope)
-          values = case knownValue scope rhs of
+          known = knownValue scope rhs <|> if inline then knownCall scope rhs else Nothing
+          values = case known of
             Just value -> M.insert symbol value (predicateValues scope)
             Nothing -> M.delete symbol (predicateValues scope)
       body' <- rewrite (Scope terms values) binder body
@@ -84,19 +86,43 @@ prepareBind dataDecls solved bind =
       Lam argument <$> rewrite (withoutBinding argument scope) binder body
     rewrite scope binder (Case scrutinee scrutineeBinder result alternatives) =
       Case <$> rewrite scope scrutineeBinder scrutinee <*> pure scrutineeBinder <*> pure result
-           <*> traverse (rewriteAlt (withoutBinding scrutineeBinder scope) binder) alternatives
+           <*> traverse (rewriteAlt (withoutBinding scrutineeBinder scope) binder scrutineeBinder) alternatives
     rewrite scope binder (Cast expr co) = flip Cast co <$> rewrite scope binder expr
     rewrite scope binder (Tick tick expr) = Tick tick <$> rewrite scope binder expr
     rewrite scope _ expr@(Var var) =
       pure (M.findWithDefault expr var (inlinedTerms scope))
     rewrite _ _ expr = pure expr
 
-    rewriteAlt scope binder (Alt con binders body) =
-      Alt con binders <$> rewrite (withoutBindings scope binders) binder body
+    rewriteAlt scope binder scrutinee (Alt con binders body) =
+      Alt con binders <$> rewrite branchScope binder body
+      where
+        innerScope = withoutBindings scope binders
+        branchScope = case con of
+          DataAlt dc ->
+            let matched = constructorValue (F.symbol (dataConName dc))
+                  [F.EVar (F.symbol field) | field <- binders, isNonCoVarId field]
+             in innerScope { predicateValues = M.insert (F.symbol scrutinee) matched (predicateValues innerScope) }
+          _ -> innerScope
 
     withoutBindings = foldr withoutBinding
     withoutBinding var scope =
       Scope (M.delete var (inlinedTerms scope)) (M.delete (F.symbol var) (predicateValues scope))
+
+-- | Collect the Core binders whose resolved symbols may appear in solved
+-- refinements. Their unique suffixes distinguish binders with the same name.
+localBinders :: CoreBind -> [Var]
+localBinders = concatMap go . rhsOf
+  where
+    rhsOf (NonRec _ expr) = [expr]
+    rhsOf (Rec binds) = map snd binds
+    go (App fun arg) = go fun ++ go arg
+    go (Lam binder body) = binder : go body
+    go (Let bind body) = bindersOf bind ++ localBinders bind ++ go body
+    go (Case scrutinee binder _ alternatives) = binder : go scrutinee ++ concatMap alt alternatives
+    go (Cast expr _) = go expr
+    go (Tick _ expr) = go expr
+    go _ = []
+    alt (Alt _ fields body) = fields ++ go body
 
 isANFVar :: Var -> Bool
 isANFVar = isPrefixOf "lq_anf" . showStripped
@@ -122,6 +148,17 @@ knownValue scope expr
       let symbol = F.symbol var
        in Just (M.findWithDefault (F.EVar symbol) symbol (predicateValues scope))
 knownValue _ _ = Nothing
+
+-- A first-order call bound to an ANF temporary can occur in an inferred
+-- equality. Inline its logic expression when the temporary is removed.
+knownCall :: Scope -> CoreExpr -> Maybe F.Expr
+knownCall scope expr
+  | (Var fun, args, _) <- collectArgsTicks (const True) expr
+  , termArgs@(_ : _) <- filter (not . isTyCoArg) args
+  , all (not . isPredExpr) termArgs
+  , Just values <- traverse (knownValue scope) termArgs =
+      Just (foldl F.EApp (F.EVar (F.symbol fun)) values)
+  | otherwise = Nothing
 
 constructorValue :: F.Symbol -> [F.Expr] -> F.Expr
 constructorValue con [num@(F.ECon (F.I _))]

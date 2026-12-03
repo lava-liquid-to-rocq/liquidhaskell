@@ -1,4 +1,3 @@
-{-# LANGUAGE ConstraintKinds #-}
 {-# LANGUAGE OrPatterns #-}
 {-# LANGUAGE LambdaCase #-}
 {-# OPTIONS_GHC -Wall #-}
@@ -21,11 +20,15 @@ import Text.PrettyPrint.HughesPJClass hiding (first)
 
 import Debug.Trace (trace)
 import GHC.Core
+import GHC.Core.Type (splitTyConApp_maybe)
+import GHC.Core.Utils (exprType)
 import GHC.Types.Literal
-import GHC.Types.Name (NamedThing, getSrcSpan)
+import GHC.Types.Name (getSrcSpan)
+import GHC.Types.Var (Var)
 import GHC.Utils.Outputable (ppr, showSDocUnsafe)
 import           Language.Haskell.Liquid.GHC.Misc (isDataConId)
 import           Language.Haskell.Liquid.Types.RType (SpecType)
+import           Language.Haskell.Liquid.Types.RefType (ofType)
 import           Language.Haskell.Liquid.Types.Types (AnnInfo (..))
 import qualified Language.Haskell.Liquid.Types.Types ()
 
@@ -34,9 +37,6 @@ import           Language.Haskell.Liquid.RefCore.Misc
 import           Language.Haskell.Liquid.RefCore.Simplify (typeAppMarker)
 import           Language.Haskell.Liquid.RefCore.Names (Id, hashName)
 import qualified Language.Haskell.Liquid.RefCore.Calculus as Calc
-
--- | Constraint synonym for GHC Core binder variables
-type CoreBinder b = (Data b, Show b, NamedThing b)
 
 -- | A top-level definition extracted from GHC Core
 data Def = Def
@@ -100,7 +100,7 @@ predicateTypesOf (ExtractionTypes predicateTypes _ _) = predicateTypes
 --
 -- > transBind(NonRec f = e) = trans(f,e)
 -- > transBind(Rec [f_1 = e_1, …, f_n = e_n]) = trans(f_1,e_1)
-transBind :: (CoreBinder b) => SLH.PredicateTypes -> String -> AnnInfo SpecType -> M.Map Int (Either String [SpecType]) -> Bind b -> Def
+transBind :: SLH.PredicateTypes -> String -> AnnInfo SpecType -> M.Map Int (Either String [SpecType]) -> CoreBind -> Def
 transBind predicateTypes modId annotations typeApps binds = case binds of
   NonRec b e -> mkDef b e
   Rec [(b, e)] -> mkDef b e
@@ -156,7 +156,7 @@ instance Pretty AppHead where
 
 -- | Flatten and translate an application, returning a structured head and
 -- surrounding let-bindings used to extract expressions from refinements
-flattenCoreApp :: (CoreBinder b) => Id -> ExtractionTypes -> Id -> Expr b -> (Calc.Expr -> Calc.Expr, (AppHead, [CalcArg]))
+flattenCoreApp :: Id -> ExtractionTypes -> Id -> CoreExpr -> (Calc.Expr -> Calc.Expr, (AppHead, [CalcArg]))
 flattenCoreApp modId infTypes f e =
   let (hd, args) = apps e
       (letBindersArgs, sArgs) = first (foldr (.) id) . unzip $ map transArg args
@@ -164,7 +164,6 @@ flattenCoreApp modId infTypes f e =
         case hd of
           Var name -> (id, VarHead headSym)
             where
-              tphd = SLH.transType (predicateTypesOf infTypes) "" (SLH.ConstrArgsCtx Nothing []) <$> binderType infTypes name
               headSym = case classifyHead . stripLegalName modId $ show name of
                 HGeneric n | isDataConId name -> HDC n
                 h -> h
@@ -172,11 +171,11 @@ flattenCoreApp modId infTypes f e =
    in (letBinderHd . letBindersArgs, (appHd, sArgs))
   where
     -- Flattens an application
-    apps :: Expr b -> (Expr b, [Expr b])
+    apps :: CoreExpr -> (CoreExpr, [CoreExpr])
     apps (App tm1 tm2) = second (++ [tm2]) $ apps tm1
     apps tm = (tm, [])
     -- Translates an argument as a let-binding context and a CalcArg
-    transArg :: (CoreBinder b) => Expr b -> (Calc.Expr -> Calc.Expr, CalcArg)
+    transArg :: CoreExpr -> (Calc.Expr -> Calc.Expr, CalcArg)
     transArg (Tick tick (Type _))
       | Just index <- typeAppMarker tick =
           let ExtractionTypes predicateTypes _ typeApps = infTypes
@@ -239,7 +238,7 @@ toStr = showConstr . toConstr
 -- The first argument is the name of the top-level binder we are translating.
 -- Unsupported: casts, coercions, mutually recursive lets
 -- Ignored: ticks
-trans :: (CoreBinder b) => Id -> ExtractionTypes -> Id -> Expr b -> Calc.Expr
+trans :: Id -> ExtractionTypes -> Id -> CoreExpr -> Calc.Expr
 trans modId _ _ (Var n)
   | M.member strippedName SLH.builtinDCs = Calc.Reft $ transName strippedName
   | isDataConId n = Calc.Reft $ Calc.DC strippedName
@@ -257,26 +256,29 @@ trans _ _ _ c@Cast {} = error $ "cast expression not supported: " ++ toStr c
 trans _ _ _ l@(Lam {}) = error $ "lambda-abstraction outside of let-binding not supported: " ++ toStr l
 
 -- | Translate applications by flattening them and translating the parsed application
-transApp :: (CoreBinder b) => Id -> ExtractionTypes -> Id -> Expr b -> Calc.Expr
+transApp :: Id -> ExtractionTypes -> Id -> CoreExpr -> Calc.Expr
 transApp modId infTypes f app = letBinders $ transFlattenedApp appHead sArgs
   where
     (letBinders, (appHead, sArgs)) = flattenCoreApp modId infTypes f app
 
 -- | Translate case expressions
-transCase :: (CoreBinder b) => Id -> ExtractionTypes -> Id -> Expr b -> [Alt b] -> Calc.Expr
+transCase :: Id -> ExtractionTypes -> Id -> CoreExpr -> [CoreAlt] -> Calc.Expr
 transCase modId infTypes f e [] = trans modId infTypes f e
 -- TODO: we now support match on simple terms, so change mkCase to support it
 transCase modId infTypes f e alts = mkCaseExpr eT
   where
-    mkCaseExpr (Calc.Reft (Calc.Var (Calc.TermVar x' _ _))) = mkCase f x' branches
-    mkCaseExpr (Calc.Reft {}) = Calc.Let y Nothing eT (mkCase f y branches)
+    mkCaseExpr (Calc.Reft (Calc.Var (Calc.TermVar x' _ _))) = mkCase f x' typeArgs branches
+    mkCaseExpr (Calc.Reft {}) = Calc.Let y Nothing eT (mkCase f y typeArgs branches)
     mkCaseExpr _ = error $ "unexpected case: case " ++ prettyShow eT ++ " of \n" ++ intercalate "\n" (map show branches)
     eT = trans modId infTypes f e
     y = "x_" ++ hashName eT
     branches = map (altToClause modId infTypes f) alts
+    typeArgs = case splitTyConApp_maybe (exprType e) of
+      Just (_, args) -> map (SLH.transType mempty modId (SLH.ConstrArgsCtx Nothing []) . ofType) args
+      Nothing -> []
 
 -- | Translate let bindings
-transLet :: (CoreBinder b) => Id -> ExtractionTypes -> Id -> Bind b -> Expr b -> Calc.Expr
+transLet :: Id -> ExtractionTypes -> Id -> CoreBind -> CoreExpr -> Calc.Expr
 transLet modId infTypes f bind body =
   let (x, ex) = deconstructBind bind
    in case ex of
@@ -286,7 +288,7 @@ transLet modId infTypes f bind body =
           -- variables bound in the translated type using the names introduced
           -- by the λs in Core
           let (ys, ex') = collectLambdas ex
-              tp = SLH.transType (predicateTypesOf infTypes) "" (SLH.ConstrArgsCtx Nothing []) <$> binderType infTypes x
+              tp = SLH.transType (predicateTypesOf infTypes) modId (SLH.ConstrArgsCtx Nothing []) <$> binderType infTypes x
            in Calc.Let
                 (stripLegalName modId $ show x)
                 (Calc.renameParams ys <$> tp)
@@ -305,23 +307,22 @@ transLit (LitDouble x) = Calc.FloatLit $ fromRational x
 transLit other = error $ "Unsupported literal " ++ toStr other
 
 -- | Fall back to non-mutually recursive binds
-deconstructBind :: (NamedThing b) => Bind b -> (b, Expr b)
+deconstructBind :: CoreBind -> (Var, CoreExpr)
 deconstructBind (NonRec b e) = (b, e)
 deconstructBind (Rec [(b, e)]) = (b, e)
 deconstructBind (Rec (_ : _)) = error "Found list of mutually recursive binders while translating."
 deconstructBind (Rec []) = error "Found empty list of mutually recursive binders while translating."
 
 -- | Retrieves the type inferred by Liquid Haskell for a variable
-binderType :: (Show b, NamedThing b) => ExtractionTypes -> b -> Maybe SpecType
+binderType :: ExtractionTypes -> Var -> Maybe SpecType
 binderType (ExtractionTypes _ (AI infTypes) _) x =
   case HM.lookup (getSrcSpan x) infTypes of
     Just [(Just qualifName, tp)] ->
       return $ assert (Text.unpack (snd $ Text.breakOnEnd (Text.singleton '.') qualifName) == show x) tp
-    Just ann -> Nothing
     _ -> Nothing
 
 -- | Straightforward translation of Haskell cases
-altToClause :: (CoreBinder b) => Id -> ExtractionTypes -> Id -> Alt b -> Branch
+altToClause :: Id -> ExtractionTypes -> Id -> CoreAlt -> Branch
 altToClause modId infTypes f (Alt con bs e) =
   ((go con, map (\b -> (stripLegalName modId $ show b, False)) bs), Just (trans modId infTypes f e))
   where
@@ -334,15 +335,21 @@ altToClause modId infTypes f (Alt con bs e) =
 -- | Flattens and translate abstractions
 --
 -- > flattenFun(λx1. λx2.…λxn.e) = λx1…xn.trans(e)
-flattenFun :: (CoreBinder b) => Id -> ExtractionTypes -> Id -> Expr b -> ([Id], Calc.Expr)
+flattenFun :: Id -> ExtractionTypes -> Id -> CoreExpr -> ([Id], Calc.Expr)
 flattenFun modId infTypes f (Lam b e) = first ((stripLegalName modId . show) b :) $ flattenFun modId infTypes f e
 flattenFun modId infTypes f e = ([], trans modId infTypes f e)
 
 {- The following is based on code liquidhaskell-boot Transforms/CoreToLogic -}
 
 -- | Cut redundant branches and matches and construct the given match
-mkCase :: Id -> Id -> [Branch] -> Calc.Expr
-mkCase f x = transCaseExpr (Just f) x False
+mkCase :: Id -> Id -> [Calc.RefType] -> [Branch] -> Calc.Expr
+mkCase f x typeArgs = transCaseExpr (Just f) x False . map substitutePattern
+  where
+    -- Rebuild a matched value with the type arguments of its Core scrutinee.
+    -- The substitution can also insert this application in a refinement.
+    substitutePattern branch =
+      let patternTerm = Calc.mkApplications (Calc.DC (brCon branch)) typeArgs (map Calc.mkVar (brVars branch))
+       in modifyBrBody (Calc.subst (Calc.TermSub patternTerm) x) branch
 
 collapseUnproductiveMatches :: Branch -> Branch
 collapseUnproductiveMatches = modifyBrBody go
@@ -359,16 +366,8 @@ transCaseExpr = recurse []
       {- traceFuncRet ["recurse", show prevPats, show fO, indVar, show isRec, show cases] $ -}
       Calc.substs (map (\(x, r) -> (Calc.TermSub r, x)) substs) res
       where
-        -- Replace occurrences of the induction variable with the constructor application in each branch
-        cases =
-          map
-            ( \br ->
-                let conApp = foldl Calc.App (Calc.DC (brCon br)) (map Calc.mkVar (brVars br))
-                 in modifyBrBody (Calc.subst (Calc.TermSub conApp) indVar) br
-            )
-            cases'
         res = caseOrInduct indVar branches
-        (cutCases, substs) = cutRedundantBranches indVar prevPats cases
+        (cutCases, substs) = cutRedundantBranches indVar prevPats cases'
         cleanedCases = map collapseUnproductiveMatches cutCases
         isRecursive :: Calc.Expr -> Bool
         isRecursive e = maybe False (`occursFreeIn` e) fO
