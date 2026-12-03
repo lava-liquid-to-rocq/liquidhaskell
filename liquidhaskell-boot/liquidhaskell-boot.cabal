@@ -1,6 +1,6 @@
 cabal-version:      2.4
 name:               liquidhaskell-boot
-version:            0.9.14.1.1
+version:            0.9.14.1.3
 synopsis:           Liquid Types for Haskell
 description:        This package provides a plugin to verify Haskell programs.
                     But most likely you should be using the [liquidhaskell package](https://hackage.haskell.org/package/liquidhaskell)
@@ -120,6 +120,8 @@ library
                       LiquidHaskellBoot
                       Paths_liquidhaskell_boot
   other-modules:      Language.Haskell.Liquid.GHC.Plugin.Serialisation
+                      Language.Haskell.Liquid.GHC.Plugin.Cache
+                      Language.Haskell.Liquid.GHC.Plugin.Iface
                       Language.Haskell.Liquid.GHC.Plugin.SpecFinder
                       Language.Haskell.Liquid.GHC.Plugin.Types
                       Language.Haskell.Liquid.RefCore.CoreToLH
@@ -130,7 +132,7 @@ library
   hs-source-dirs:     src src-ghc src-ghc-9.10
 
   build-depends:      base                 >= 4.11.1.0 && < 5
-                    , Diff                 >= 0.3 && < 1.1
+                    , Diff                 >= 0.3
                     , array
                     , aeson
                     , binary
@@ -149,7 +151,7 @@ library
                     , gitrev
                     , hashable             >= 1.3 && < 1.6
                     , hscolour             >= 1.22
-                    , liquid-fixpoint      == 0.9.6.3.7
+                    , liquid-fixpoint      == 0.9.6.3.9
                     , mtl                  >= 2.1
                     , githash
                     , megaparsec           >= 8
@@ -168,9 +170,9 @@ library
                     , extra
   default-language:   Haskell98
   default-extensions: PatternGuards, RecordWildCards, DoAndIfThenElse
-  ghc-options:        -W -fwarn-missing-signatures -Wno-x-partial
+  ghc-options:        -W -fwarn-missing-signatures -Wno-x-partial -Wno-incomplete-record-selectors
   if flag(devel)
-    ghc-options:      -Wall -Werror -Wno-x-partial
+    ghc-options:      -Wall -Werror -Wno-x-partial -Wno-incomplete-record-selectors
 
 test-suite ghc-api-tests
   type:             exitcode-stdio-1.0
@@ -198,7 +200,7 @@ test-suite liquidhaskell-parser
                   , liquidhaskell-boot
                     -- earlier versions of megaparsec produce different output
                     -- on parse errors
-                  , megaparsec      >= 9.8
+                  , megaparsec      >= 9.8.2
                   , syb
                   , tasty           >= 0.10
                   , tasty-ant-xml

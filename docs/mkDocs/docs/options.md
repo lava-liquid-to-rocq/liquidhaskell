@@ -20,7 +20,7 @@ You can pass options in different ways:
 
         liquid --opt1 --opt2 ...
 
-The options are descibed below (and by the legacy executable: `liquid --help`)
+The options are described below (and by the legacy executable: `liquid --help`)
 
 ## Theorem Proving
 
@@ -59,6 +59,9 @@ liquid annotation
 ```
 {-@ automatic-instances theorem @-}
 ```
+
+The directive is read only under `--ple-local`. A module that sets neither
+`--ple-local` nor `--ple` and still carries the directive is rejected.
 
 Normally, PLE will only unfold invocations only if the arguments are known
 with enough precision to enter some of the equations of the function. For
@@ -200,7 +203,7 @@ patternMatch :: Int -> (Int -> Int) -> Term -> Proof
 patternMatch _ _ MkId = trivial
 ```
 
-From the pattern maching of `MkId`, Liquid Haskell can infer the
+From the pattern matching of `MkId`, Liquid Haskell can infer the
 equality `f = id`. But this is not enough to allow PLE to unfold `f`
 in the goal `f x = x`. The `--dependantcase` flag unifies the
 arguments of indexed types like `f = id`. This equality induces a
@@ -473,6 +476,30 @@ with the `--no-termination` option.
 
 See the [specifications section](specifications.md) for how to write termination specifications.
 
+
+## Refinement Check
+
+**Options:** `check-refinements`
+By **default** the predicates of the refinements are not checked to satisfy 
+their refienement type specifications. For example, [tests/neg/CheckRefinements.hs](https://github.com/ucsd-progsys/liquidhaskell/blob/develop/tests/neg/CheckRefinements.hs) 
+
+
+```haskell
+{-@ test :: () -> {v:() | get 0 Nil == 0 } @-}
+test :: () -> ()
+test _ = undefined
+
+{-@ get :: n:{Int | 0 <= n } -> {v:List Int | n < mylen v} -> Int @-}
+```
+
+The call `get 0 Nil` in the refinement of `test` violates the specification of `get`. This error will only be detected when the `check-refinements` flag is on. 
+
+No checking such refinements cannot lead to unsoundness, since the predicate 
+language is interpreted as a logical language, thus all functions are total. 
+Yet, it can lead to unexpected behaviours and make PLE diverge. 
+The checks slow down verification time, the error messages can be difficult to understand still, and soundness is not at stake, so the feature is disabled by default. 
+
+
 ## Positivity Check
 
 **Options:** `no-positivity-check`
@@ -506,7 +533,7 @@ worse :: ()
 worse = bad (Very bad)
 ```
 
-Note that all positive occurrences are permited, unlike Coq that only allows the strictly positive ones
+Note that all positive occurrences are permitted, unlike Coq that only allows the strictly positive ones
 (see: https://vilhelms.github.io/posts/why-must-inductive-types-be-strictly-positive/)
 
 ## Refined data constructors
@@ -695,7 +722,7 @@ declarations and instances. Class methods can be used in refinements, and
 LiquidHaskell should be able to elaborate the dictionaries they need.
 
 Termination checks for functions and methods that use methods is experimental.
-Sometimes using `--aux-inline` migh help the termination checks.
+Sometimes using `--aux-inline` might help the termination checks.
 
 The flag `--aux-inline` beta-reduces the applications in Core of the form
 `method_name dictionary other arguments`. The result looks like

@@ -20,6 +20,8 @@ module Language.Haskell.Liquid.Bare (
 
 import           Control.Monad                              (forM, mplus, when)
 import qualified Control.Exception                          as Ex
+import           Data.Either (fromRight)
+import           Data.Foldable                              (traverse_)
 import qualified Data.Maybe                                 as Mb
 import qualified Data.List                                  as L
 import qualified Data.HashMap.Strict                        as M
@@ -65,6 +67,11 @@ import           Language.Haskell.Liquid.UX.Config
 import Data.Hashable (Hashable)
 import Data.Bifunctor (bimap, first)
 import Data.Function (on)
+import qualified Data.IORef as IORef
+import qualified GHC.Tc.Utils.TcType as TcType
+import qualified GHC.Tc.Utils.Monad as TcMonad
+import qualified GHC.Types.Var.Set as VarSet
+import qualified GHC.Data.IOEnv as IOEnv
 
 
 {- $creatingTargetSpecs
@@ -233,14 +240,15 @@ makeGhcSpec0 stratNames cfg ghcTyLookupEnv tcg instEnvs lenv localVars src lmap 
     if allowTC then Bare.makeClassAuxTypes (elaborateSpecType coreToLg simplifier) datacons instMethods
                               >>= elaborateSig sig
                else pure sig
-  let (dg3, refl)    = withDiagnostics $ makeSpecRefl src specs env name elaboratedSig tycEnv
+  checkedSig <- if checkRefinements cfg then addRefinementChecks elaboratedSig else pure elaboratedSig
+  let (dg3, refl)    = withDiagnostics $ makeSpecRefl src specs env name checkedSig tycEnv
   let eqs            = gsHAxioms refl
   let (dg4, measEnv) = withDiagnostics $ addOpaqueReflMeas cfg tycEnv env mySpec measEnv0 specs eqs
   let qual = makeSpecQual cfg env globalRdrEnv tycEnv measEnv rtEnv mySpec iSpecs2
   let (dg5, spcVars) = withDiagnostics $ makeSpecVars cfg src mySpec env measEnv
   let (dg6, spcTerm) = withDiagnostics $ makeSpecTerm cfg     mySpec lenv env
-  let sData    = makeSpecData  src env sigEnv measEnv elaboratedSig specs
-  let finalLiftedSpec = makeLiftedSpec name src env refl sData elaboratedSig qual myRTE (lSpec0 <> lSpec1)
+  let sData    = makeSpecData  src env sigEnv measEnv checkedSig specs
+  let finalLiftedSpec = makeLiftedSpec name src env refl sData checkedSig qual myRTE (lSpec0 <> lSpec1)
   let diags    = mconcat [dg0, dg1, dg2, dg3, dg4, dg5, dg6]
 
   -- Dump reflections, if requested
@@ -257,7 +265,7 @@ makeGhcSpec0 stratNames cfg ghcTyLookupEnv tcg instEnvs lenv localVars src lmap 
   pure (diags, SP
     { _gsConfig = cfg
     , _gsImps   = makeImports mspecs
-    , _gsSig    = addReflSigs env name rtEnv measEnv refl elaboratedSig
+    , _gsSig    = addReflSigs env name rtEnv measEnv refl checkedSig
     , _gsRefl   = refl
     , _gsData   = sData
     , _gsQual   = qual
@@ -346,6 +354,50 @@ makeGhcSpec0 stratNames cfg ghcTyLookupEnv tcg instEnvs lenv localVars src lmap 
       pure
         si
           { gsTySigs = F.notracepp ("asmSigs" ++ F.showpp (gsAsmSigs si)) tySigs ++ auxsig  }
+
+    addRefinementChecks si = do
+      ref <- Ghc.liftIO $ IORef.newIORef []
+      logger <- Ghc.getLogger
+      let collect signatureType e queryType =
+            let coreType = Ghc.exprType e
+                (typeBinders, constraints, _) = TcType.tcSplitSigmaTy coreType
+                hasFreeTypeVariables = not . VarSet.isEmptyVarSet $ Ghc.tyCoVarsOfType coreType
+                hasEvidenceVariables = VarSet.anyVarSet GM.isEvidenceVar (Ghc.exprFreeVars e)
+            in when (null typeBinders && null constraints && not hasFreeTypeVariables && not hasEvidenceVariables) $
+                 Ghc.liftIO $ IORef.modifyIORef' ref
+                 (RefinementCheck e (F.atLoc signatureType queryType) :)
+          checkSignature (x, signatureType) = do
+            oldChecks <- Ghc.liftIO $ IORef.readIORef ref
+            -- Conversion helpers currently report unsupported Liquid-only
+            -- constructs with GhcException (via `todo`/`panic`), which
+            -- `tryMostM` deliberately does not catch.  Treat those as a
+            -- failed best-effort conversion as well.
+            -- Keep `tryTc` on the outside: if conversion panics after adding
+            -- wanted constraints, it must still get a chance to restore the
+            -- typechecker state before we continue with the module.
+            result <- if null (allTyVars (F.val signatureType))
+              then TcMonad.tryTc $ IOEnv.tryAllM $ TcMonad.discardWarnings $ TcMonad.discardConstraints $
+                traverse_
+                  (elaborateSpecTypeWith (collect signatureType) coreToLg simplifier)
+                  signatureType
+              else pure (Nothing, mempty)
+            case result of
+              (Just (Right ()), _) -> pure ()
+              _ -> do
+                -- Elaboration may have collected earlier refinements from the
+                -- same signature before encountering an unsupported one.
+                Ghc.liftIO $ IORef.writeIORef ref oldChecks
+                let warning = mkWarning
+                      (GM.sourcePos2SrcSpan (F.loc signatureType) (F.locE signatureType))
+                      (text $ "Cannot check refinements for " ++ F.showpp x ++
+                        ": not every predicate has a Haskell equivalent.")
+                Ghc.liftIO $ printWarning logger warning
+      -- Elaboration supplies the dependent lambda type for every refinement.
+      -- This is a best-effort pass: Liquid-only predicates are left to the
+      -- ordinary sort checker and reported with a warning.
+      mapM_ checkSignature (gsTySigs si)
+      checks <- reverse <$> Ghc.liftIO (IORef.readIORef ref)
+      pure si { gsReftChecks = checks }
 
     simplifier :: Ghc.CoreExpr -> Ghc.TcRn Ghc.CoreExpr
     simplifier = pure -- no simplification
@@ -959,11 +1011,20 @@ addReflSigs env name rtEnv measEnv refl sig =
     reflected               = S.fromList $ fst <$> notReflActualTySigs
     notReflected xt         = fst xt `notElem` reflected
 
+-- | Resolves the binders of the @ple@ and @automatic-instances@ annotations.
+--
+-- They are read only under @--ple-local@, and @--ple@ already covers the whole
+-- module, so with neither flag set the annotation would be dropped without a
+-- word. Report it. See #2737.
 makeAutoInst :: Bare.Env -> Ms.BareSpec ->
                 Bare.Lookup (S.HashSet Ghc.Var)
-makeAutoInst env spec = S.fromList <$> kvs
+makeAutoInst env spec
+  | not (S.null autois), not (allowPLE (getConfig env)) =
+      Left [ ErrPleDisabled (GM.fSrcSpan lx) (pprint (val lx)) | lx <- S.toList autois ]
+  | otherwise = S.fromList <$> kvs
   where
-    kvs = forM (S.toList (Ms.autois spec)) $
+    autois = Ms.autois spec
+    kvs = forM (S.toList autois) $
             Bare.lookupGhcIdLHName env
 
 
@@ -998,6 +1059,7 @@ makeSpecSig stratNames cfg name mySpec specs env sigEnv tycEnv measEnv cbs = do
     , gsTexprs   = [ (v, t, es) | (v, t, Just es) <- mySigs ]
     , gsRelation = relation
     , gsAsmRel   = asmRel
+    , gsReftChecks = []
     })
   where
     (instances, dicts) = Bare.makeSpecDictionaries env sigEnv (name, mySpec) (M.toList specs)
@@ -1231,6 +1293,62 @@ makeNewType env sigEnv name d = do
     getTy n l _                = Ex.throw (mkErr n l)
     mkErr n l                  = ErrOther (GM.sourcePosSrcSpan l) ("Bad new type declaration:" <+> F.pprint n) :: UserError
 
+-- | For every user-declared @newtype@ we synthesize a datatype invariant.
+--
+-- The invariant states for every value @v@ the measure equations that the
+-- defined measures provide. It also states the predicates in the refinement
+-- type of the newtype. For example, for the newtype
+--
+-- > newtype Pos = Pos { unPos :: { v:Int | v > 0 } }
+--
+--   and the measure
+--
+-- > {-@ measure m @-}
+-- > m :: Pos -> Int
+-- > m (Pos v) = v + 1
+--
+-- the invariant is
+--
+-- > {-@ invariant {v:Pos | m v = unPos v + 1 && unPos v > 0 && v == Pos (unPos v)} @-}
+--
+-- See note [Newtype checking] in "Language.Haskell.Liquid.Constraint.Generate".
+makeNewTypeInvariants :: Bare.Env -> Bare.MeasEnv -> Bare.ModSpecs -> [(Maybe Ghc.Var, LocSpecType)]
+makeNewTypeInvariants env measEnv specs =
+    [ (Nothing, inv)
+    | (name, spec) <- M.toList specs
+    , d            <- Ms.newtyDecls spec
+    , Just tc      <- [fromRight Nothing (Bare.lookupGhcDnTyCon env name (tycName d))]
+    , Just dc      <- [Ghc.tyConSingleDataCon_maybe tc]
+    , [_]          <- [Ghc.dataConOrigArgTys dc]                -- exactly one field
+    , Just dcT     <- [lookup (Ghc.dataConWorkId dc) dcSpecs]
+    , Just inv     <- [mkNewTypeInvariant tc dc (val dcT) (tycSrcPos d)]
+    ]
+  where
+    dcSpecs = Bare.meDataCons measEnv
+
+mkNewTypeInvariant :: Ghc.TyCon -> Ghc.DataCon -> SpecType -> F.SourcePos -> Maybe LocSpecType
+mkNewTypeInvariant tc dc dcT l = do
+    fl <- Mb.listToMaybe (Ghc.dataConFieldLabels dc)
+    let r = -- {v:_ | v == dc y}
+            dataConReft dc  [y]
+              `meet`
+            -- Refinement type with measures
+            dataConMsReft dcT [y]
+        -- Refinement type of the argument (singleton list)
+        pf = [ p `F.subst1` (w, F.EVar y) | t <- dcArgTys, let F.Reft (w, p) = rTypeReft t ]
+        pr = F.PAnd $ F.reftPred r : pf
+        b = F.reftBind r
+        -- The argument of the newtype data constructor
+        selE  = F.mkEApp (dummyLoc (F.symbol (Ghc.flSelector fl))) [F.EVar b]
+        -- Eliminate the temporary variable y
+        invR  = F.Reft (b, F.subst (F.mkSubst [(y, selE)]) pr)
+    return (Loc l l (strengthen resT (MkUReft invR mempty)))
+  where
+    -- A temporary variable to represent the argument of the newtype datacon
+    y    = F.tempSymbol "lqNewtypeField" 0
+    resT = ofType (Ghc.mkTyConApp tc (Ghc.mkTyVarTy <$> Ghc.tyConTyVars tc)) :: SpecType
+    dcArgTys = let (_, _, ts, _, _) = bkArrowDeep dcT in ts
+
 ------------------------------------------------------------------------------------------
 makeSpecData :: GhcSrc -> Bare.Env -> Bare.SigEnv -> Bare.MeasEnv -> GhcSpecSig -> Bare.ModSpecs
              -> GhcSpecData
@@ -1258,6 +1376,7 @@ makeSpecData src env sigEnv measEnv sig specs = SpData
     name         = _giTargetMod      src
     (minvs,usI)  = makeMeasureInvariants sig mySpec
     invs         = minvs ++ concatMap (makeInvariants env sigEnv) (M.toList specs)
+                        ++ makeNewTypeInvariants env measEnv specs
 
 makeIAliases :: Bare.Env -> Bare.SigEnv -> (ModName, Ms.BareSpec) -> [(LocSpecType, LocSpecType)]
 makeIAliases env sigEnv (name, spec)

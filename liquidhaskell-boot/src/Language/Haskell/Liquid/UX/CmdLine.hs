@@ -153,6 +153,7 @@ defConfig = Config
   , reflection                    = False
   , compileSpec                   = False
   , typeclass                     = False
+  , checkRefinements              = False
   , auxInline                     = False
   , rwTerminationCheck            = False
   , skipModule                    = False
@@ -332,6 +333,8 @@ lhOptions =
       "Only compile specifications (into .bspec file); skip verification"
   , opt [] ["typeclass"] (NoArg $ fm $ \c -> c { typeclass = True })
       "Enable typeclass support"
+  , opt [] ["check-refinements"] (NoArg $ fm $ \c -> c { checkRefinements = True })
+      "Check refinement predicates do not violate the refined specifications"
   , opt [] ["aux-inline"] (NoArg $ fm $ \c -> c { auxInline = True })
       ("Beta-reduce applications of methods to dictionaries in Core. Might help\n" ++
        "termination checks of functions that use methods."
@@ -366,10 +369,10 @@ lhOptions =
       "Allow refining constructors with unsafe refinements"
   , opt [] ["ddump-timings"] (NoArg $ fm $ \c -> c { ddumpTimings = True })
       "Dump time measures of the Liquid Haskell plugin"
-  , opt [] ["refcore"] (NoArg $ fm $ \c -> c { refcore = True })
-      "Extract RefCore Calculus declarations"
-  , opt [] ["refcore-text"] (NoArg $ fm $ \c -> c { refcoreText = True })
-      "Also write the human-readable .ilh text dump (debug)"
+  , opt [] ["refcore"] (NoArg $ fm $ \c -> c { refcore = True, checkRefinements = True })
+      "Extract RefCore Calculus declarations and enable --check-refinements"
+  , opt [] ["refcore-text"] (NoArg $ fm $ \c -> c { refcoreText = True, checkRefinements = True })
+      "Also write the human-readable .ilh text dump (debug) and enable --check-refinements"
   , opt [] ["modern"] (NoArg $ fm $ \c -> c { modern = True })
       "Enable modern features (--reflection, --ple, --etabeta, --dependantcase)"
   , opt [] ["warn-on-term-holes"] (NoArg $ fm $ \c -> c { warnOnTermHoles = True })

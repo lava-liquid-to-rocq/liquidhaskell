@@ -119,7 +119,7 @@ import           Language.Haskell.Liquid.Types.Variance
 import           Language.Haskell.Liquid.Misc
 import           Language.Haskell.Liquid.Types.Names
 import qualified Language.Haskell.Liquid.GHC.Misc as GM
-import           Language.Haskell.Liquid.GHC.Play (mapType, stringClassArg, isRecursivenewTyCon)
+import           Language.Haskell.Liquid.GHC.Play (mapType, stringClassArg)
 import           Liquid.GHC.API        as Ghc hiding ( Expr, get
                                                                       , Located
                                                                       , tyConName
@@ -397,8 +397,10 @@ rVar   = (`RVar` trueReft) . RTV
 rTyVar :: TyVar -> RTyVar
 rTyVar = RTV
 
-updateRTVar :: RTVar b v c RTyVar -> RTVar Symbol Symbol RTyCon RTyVar
-updateRTVar (RTVar (RTV a) _) = RTVar (RTV a) (rTVarInfo a)
+-- | Compute 'RTVarInfo' for an 'RTVar' if the info is not already present.
+updateRTVar :: SpecRTVar -> SpecRTVar
+updateRTVar (RTVar (RTV a) RTVNoInfo{}) = RTVar (RTV a) (rTVarInfo a)
+updateRTVar v = v
 
 rTVar :: TyVar -> RTVar Symbol Symbol RTyCon RTyVar
 rTVar a = RTVar (RTV a) (rTVarInfo a)
@@ -1553,10 +1555,6 @@ typeSort tce = go
     go τ@(ForAllTy _ _) = typeSortForAll tce τ
     -- go (TyConApp c τs)  = fApp (tyConFTyCon tce c) (go <$> τs)
     go (TyConApp c τs)
-      | isNewTyCon c
-      , not (isRecursivenewTyCon c)
-      , τs `lengthAtLeast` newTyConEtadArity c
-      = go (Ghc.newTyConInstRhs c τs)
       | Ghc.isFamilyTyCon c
       , Ghc.piResultTys (Ghc.tyConKind c) τs `Ghc.eqType` naturalTy
       = FInt

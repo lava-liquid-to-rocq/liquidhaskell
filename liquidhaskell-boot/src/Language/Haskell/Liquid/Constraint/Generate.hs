@@ -12,7 +12,6 @@
 
 {-# OPTIONS_GHC -Wno-orphans #-}
 {-# OPTIONS_GHC -Wno-incomplete-uni-patterns #-}
-{-# OPTIONS_GHC -Wno-incomplete-record-selectors #-}
 
 -- | This module defines the representation of Subtyping and WF Constraints,
 --   and the code for syntax-directed constraint generation.
@@ -40,7 +39,6 @@ import           Data.Either.Extra                             (eitherToMaybe)
 import qualified Data.HashMap.Strict                           as M
 import qualified Data.HashSet                                  as S
 import qualified Data.List                                     as L
-import qualified Data.Foldable                                 as F
 import qualified Data.Functor.Identity
 import Language.Fixpoint.Misc (errorP, safeZip )
 import           Language.Fixpoint.Types.Visitor
@@ -70,6 +68,7 @@ import           Language.Haskell.Liquid.Constraint.Termination
 import           Language.Haskell.Liquid.Constraint.RewriteCase
 import           Language.Haskell.Liquid.Transforms.CoreToLogic (weakenResult, runToLogic, coreToLogic)
 import           Language.Haskell.Liquid.Bare.DataType (dataConMap, makeDataConChecker)
+import           Language.Haskell.Liquid.Bare.Misc (simpleSymbolVar)
 import Language.Haskell.Liquid.UX.Config
     ( HasConfig(getConfig),
       Config(typeclass, extensionality,
@@ -139,6 +138,24 @@ import qualified GHC.Data.Strict as Strict
 -- Chalmers University of Technology, 2025
 --
 -- https://odr.chalmers.se/server/api/core/bitstreams/640ee29b-b13a-44d5-9e20-200a91a11021/content
+
+
+-- Note [Newtype checking]
+--
+-- Unlike regular data types, newtypes do not show up in core with data
+-- constructors and selectors. Instead, they are represented with coercions
+-- between the newtype and its representation type.
+--
+-- We make sure to interpret these coercions as either data constructor
+-- applications or as selectors when generating constraints
+-- ('castTyNewtypeWrap') and when reflecting code to the logic
+-- ('Language.Haskell.Liquid.Transforms.CoreToLogic.newtypeCoercionDataCon').
+--
+-- Because pattern matching on newtypes is erased in core, we also need to make
+-- sure that LH inserts the appropriate predicates from measures and from the
+-- refinement types of the newtype's representation where there is a binding to
+-- a value of a newtype. This is done with invariants
+-- ('Language.Haskell.Liquid.Bare.makeNewtypeInvariants').
 
 --------------------------------------------------------------------------------
 -- | Constraint Generation: Toplevel -------------------------------------------
@@ -618,7 +635,7 @@ cconsE' γ (Cast e co) t
   = cconsE γ (f e) t
 
 cconsE' γ e@(Cast e' c) t
-  = do t' <- (`strengthen` uTop (rTypeReft t)) <$> castTy γ (exprType e) e' c
+  = do t' <- castTy γ (exprType e) e' c
        addC (SubC γ (F.notracepp ("Casted Type for " ++ GM.showPpr e ++ "\n init type " ++ showpp t) t') t) ("cconsE Cast: " ++ GM.showPpr e)
 
 cconsE' γ e t
@@ -757,6 +774,10 @@ consE γ (Var x)
 
 consE _ (Lit c)
   = refreshVV $ uRType $ literalFRefType c
+
+consE γ e@App{}
+  | Just l <- boxedLiteralExpr γ e
+  = refreshVV $ strengthenMeet (ofType $ exprType e) (uTop $ F.exprReft l)
 
 consE γ e'@(App _ _) =
   do
@@ -1026,14 +1047,35 @@ castTy γ t e (AxiomCo ca _)
     return (fromMaybe sp msp)
 
 castTy γ t e (SymCo (AxiomCo ca _))
-  = do mtc <- case isNewtypeAxiomRule_maybe ca of
-         Just (tc, _) -> lookupNewType tc
-         _ -> return Nothing
-       F.forM_ mtc (cconsE γ e)
-       castTy' γ t e
+  | Just (tc, _) <- isNewtypeAxiomRule_maybe ca
+  = do
+      -- When the user gave an explicit @{-@ newtype … @-}@ spec, we must also
+      -- check the representation @e@ against the declared field invariant.
+      mtc <- lookupNewType tc
+      forM_ mtc $ cconsE γ e
+      -- A newtype wrap is, logically, the constructor applied to @e@. Whenever
+      -- possible we type it as that constructor application ('castTyNewtypeWrap')
+      -- the same as in the @data@ case.
+      case Ghc.tyConSingleDataCon_maybe tc of
+        Just dc -> castTyNewtypeWrap γ t e dc
+        Nothing -> castTy' γ t e
 
 castTy γ t e _
   = castTy' γ t e
+
+-- | A @newtype@ /wrap/ cast @e |> Sym (Rep ~ NT)@ is, logically, the newtype
+-- constructor applied to @e@. We type the equivalent constructor application
+-- @MkNT \@ts e@, which reuses the datacon's refined type carrying the
+-- measure/selector refinements. This makes measures over a @newtype@ reduce
+-- just like their @data@ counterparts.
+--
+-- See note [Newtype checking]
+castTyNewtypeWrap :: CGEnv -> Type -> CoreExpr -> Ghc.DataCon -> CG SpecType
+castTyNewtypeWrap γ τ e dc
+  | Just (_, tyArgs) <- Ghc.splitTyConApp_maybe τ
+  = consE γ (foldl App (Var (Ghc.dataConWorkId dc)) (map Type tyArgs ++ [e]))
+  | otherwise
+  = castTy' γ τ e
 
 
 castTy' γ τ (Var x)
@@ -1255,7 +1297,7 @@ unfoldR :: SpecType -> SpecType -> [Var] -> (SpecType, [SpecType], SpecType)
 unfoldR td (RApp _ ts rs _) ys = (t3, tvys ++ yts, ignoreOblig rt)
   where
         tbody                = instantiatePvs (instantiateTys td ts) (reverse rs)
-        ((ys0,_,yts',_), rt) = safeBkArrow (F.notracepp msg $ instantiateTys tbody tvs')
+        ((ys0,_,yts',_), rt) = safeBkArrow (F.notracepp msg $ defaultPvs $ instantiateTys tbody tvs')
         msg                  = "INST-TY: " ++ F.showpp (td, ts, tbody, ys, tvs')
         yts''                = zipWith F.subst sus (yts'++[rt])
         (t3,yts)             = (last yts'', init yts'')
@@ -1278,6 +1320,24 @@ instantiatePvs           = L.foldl' go
   where
     go (RAllP p tbody) r = replacePreds "instantiatePv" tbody [(p, r)]
     go t               _ = errorP "" ("Constraint.instantiatePvs: t = " ++ showpp t)
+
+-- | @defaultPvs@ instantiates any leftover abstract-refinement binders (i.e.
+--   'RAllP') with a trivial (i.e. @True@) predicate. This is needed when the
+--   scrutinee's type carries fewer abstract-refinement arguments than the data
+--   constructor expects. That happens, for example, when the scrutinee's type
+--   is derived directly from a GHC 'Type' (as for @ignore@d bindings), since
+--   @ofType@ produces an 'RApp' with an empty list of predicate arguments,
+--   while the constructor's type (e.g. the dependent-pair encoding of tuples)
+--   still quantifies over the abstract refinement.
+--
+--   See IgnoreTupleAbsRef for an example that used to crash without this
+--   function.
+defaultPvs :: SpecType -> SpecType
+defaultPvs (RAllP p tbody) = defaultPvs (replacePreds "defaultPvs" tbody [(p, trueSpecProp p)])
+defaultPvs t               = t
+
+trueSpecProp :: RPVar -> SpecProp
+trueSpecProp p = RProp [(s, t) | (t, s, _) <- pargs p] (ofRSort (pvType p))
 
 checkTyCon :: (Outputable a) => (String, a) -> CGEnv -> SpecType -> SpecType
 checkTyCon _ _ t@RApp{} = t
@@ -1329,6 +1389,7 @@ argType _                    = Nothing
 argExpr :: CGEnv -> CoreExpr -> Maybe F.Expr
 argExpr _ (Var v)          = Just $ F.eVar v
 argExpr γ (Lit c)          = snd $ literalConst (emb γ) c
+argExpr γ e@App{}          | Just l <- boxedLiteralExpr γ e = Just l
 argExpr γ (Tick _ e)       = argExpr γ e
 argExpr γ (App e (Type _)) = argExpr γ e
 argExpr _ _                = Nothing
@@ -1375,6 +1436,8 @@ varRefType' γ x t'
 -- | create singleton types for function application
 makeSingleton :: CGEnv -> CoreExpr -> SpecType -> SpecType
 makeSingleton γ cexpr t
+  | Just e <- boxedLiteralExpr γ (simplify cexpr)
+  = strengthenMeet t (uTop $ F.exprReft e)
   | higherOrderFlag γ, App f x <- simplify cexpr
   = case (funExpr γ f, argForAllExpr x) of
       (Just f', Just x')
@@ -1396,6 +1459,20 @@ makeSingleton γ cexpr t
       = Just e
     argForAllExpr e
       = argExpr γ e
+
+boxedLiteralExpr :: CGEnv -> CoreExpr -> Maybe F.Expr
+boxedLiteralExpr γ e
+  | (Var box, args) <- collectArgs e
+  , [Lit c] <- filter isTermArg args
+  , box == dataConWorkId intDataCon
+      || simpleSymbolVar box `elem` ["I#", "W#", "F#", "D#"]
+  = snd $ literalConst (emb γ) c
+boxedLiteralExpr _ _ = Nothing
+
+isTermArg :: CoreExpr -> Bool
+isTermArg Type{}     = False
+isTermArg Coercion{} = False
+isTermArg _          = True
 
 
 

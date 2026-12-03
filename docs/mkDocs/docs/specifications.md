@@ -961,16 +961,70 @@ invariant  {v:L a| autosize v >= 0 }
 This information is all LiquidHaskell needs to prove termination
 on functions that recurse on `L a` (on ADTs in general.)
 
+A field whose own type is autosized counts towards the size, so the size grows
+along the edges between mutually recursive types
+
+```haskell
+{-@ autosize Tree @-}
+{-@ autosize Forest @-}
+data Tree   = Leaf Int | Node Forest
+data Forest = Nil | Cons Tree Forest
+```
+
+refines the constructors of both types with
+
+```haskell
+Node :: f:Forest -> {v:Tree | autosize v = 1 + autosize f}
+Cons :: t:Tree -> f:Forest -> {v:Forest | autosize v = 1 + autosize t + autosize f}
+```
+
+A field of a type that is not autosized itself, `[Tree]` for instance,
+contributes nothing.
+
+A group of mutually recursive functions gets one size function for the whole
+group, so the parameter it decreases on must have the same type in every
+function of the group. A group that recurses on, say, both an `L a` and a
+`[a]` is rejected with
+
+```
+The decreasing parameters should be of same type
+```
+
+and needs an explicit termination expression instead.
+
 ### Disabling Termination Checking
 
 To *disable* termination checking for `foo` that is,
-to *assume* that it is terminating (possibly for some
-complicated reason currently beyond the scope of LH)
-you can write
+to *assume* that it is terminating you can write
 
 ```haskell
 {-@ lazy foo @-}
 ```
+
+Be mindful that static checks become unsound in functions that do not terminate.
+For instance,
+
+```haskell
+module Test where
+
+{-@ lazy foo @-}
+{-@ foo :: Int -> { false } @-}
+foo :: Int -> Int
+foo i = 1 + foo i
+
+{-@ lazy false @-}
+{-@ false :: { false } @-}
+false :: ()
+false = false
+
+{-@ terminates :: { false } @-}
+terminates :: ()
+terminates = ()
+```
+
+The top-level proof of `false` in the above module effectively makes all checks
+in the rest of the module to pass. Without such a proof, Liquid Haskell would
+reject the definition of `terminates`.
 
 ### Common Termination Issues
 

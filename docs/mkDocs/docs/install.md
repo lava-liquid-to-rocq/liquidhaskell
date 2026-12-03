@@ -21,7 +21,7 @@ LiquidHaskell itself is installed&enabled by adding it as a dependency in your p
 
 Depending on your version of GHC, you might want to use a build of LiquidHaskell from github or from Hackage.
 
-* `ghc-9.14.1`: either use liquidhaskell-0.9.14.1.1 from Hackage or the latest from github
+* `ghc-9.14.1`: either use liquidhaskell-0.9.14.1.2 from Hackage or the latest from github
 * `ghc-9.12.2`: use liquidhaskell-0.9.12.2.1 from Hackage
 * `ghc-9.10.1`: use liquidhaskell-0.9.10.1.2 from Hackage
 * `ghc-9.8.2`: use liquidhaskell-0.9.8.2 from Hackage
@@ -54,7 +54,7 @@ codebase.
 
 ### Liquid Dependencies
 
-If you project depends on some well known library package `foo` (e.g. `base` or `vector`), then it's likely that the LiquidHaskell developers have written some specs for it. For boot libraries, that is those comming with the compiler, they are provided without further configuration. For other libraries like `vector`, a package like `liquid-vector` needs to be added to your `build-depends`.
+If you project depends on some well known library package `foo` (e.g. `base` or `vector`), then it's likely that the LiquidHaskell developers have written some specs for it. For boot libraries, that is those coming with the compiler, they are provided without further configuration. For other libraries like `vector`, a package like `liquid-vector` needs to be added to your `build-depends`.
 
 In order to see what specs are used for boot libraries, you can check the
 modules in [src](https://github.com/ucsd-progsys/liquidhaskell/tree/develop/src).

@@ -17,6 +17,8 @@ module Language.Haskell.Liquid.GHC.Plugin (
 
 import qualified Liquid.GHC.API         as O
 import           Liquid.GHC.API         as GHC hiding (Type)
+import           GHC.Data.FastString    (LexicalFastString (..))
+import           GHC.Types.Name         (setNameLoc)
 import qualified Text.PrettyPrint.HughesPJ               as PJ
 import qualified Language.Fixpoint.Types                 as F
 import qualified Language.Haskell.Liquid.GHC.Misc        as LH
@@ -32,6 +34,7 @@ import qualified Language.Haskell.Liquid.GHC.Logging     as LH   (addTcRnUnknown
 
 import           Language.Haskell.Liquid.GHC.Plugin.Types
 import qualified Language.Haskell.Liquid.GHC.Plugin.Serialisation as Serialisation
+import qualified Language.Haskell.Liquid.GHC.Plugin.Iface as Iface
 import           Language.Haskell.Liquid.GHC.Plugin.SpecFinder
                                                          as SpecFinder
 
@@ -41,7 +44,8 @@ import           Language.Haskell.Liquid.Transforms.Rewrite (rewriteBinds)
 
 import           Control.Monad
 import qualified Control.Monad.Catch as Ex
-import           Control.Exception (SomeException, displayException)
+import           Control.Exception (SomeException, someExceptionContext)
+import           Control.Exception.Context
 import           Control.Monad.IO.Class (MonadIO)
 
 import           Data.Coerce
@@ -50,11 +54,13 @@ import qualified Data.List                               as L
 import           Data.IORef
 import qualified Data.Map                                as M
 import           Data.Map                                 ( Map )
+import           Data.Maybe                               ( fromMaybe )
 
 
 import qualified Data.HashSet                            as HS
 import qualified Data.HashMap.Strict                     as HM
 
+import           System.IO                                ( hPutStrLn, stderr )
 import           System.IO.Unsafe                         ( unsafePerformIO )
 import           Language.Fixpoint.Types           hiding ( errs
                                                           , panic
@@ -81,12 +87,6 @@ import           Language.Haskell.Liquid.RefCore.Misc (TypeApplications) -- RefC
 import           Language.Haskell.Liquid.RefCore.Extract (SrcInfo (..), extractCalculus, writeIlh, writeIlhBin)
 
 
--- | Represents an abnormal but non-fatal state of the plugin. Because it is not
--- meant to escape the plugin, it is not thrown in IO but instead carried around
--- in an `Either`'s `Left` case and handled at the top level of the plugin
--- function.
-newtype LiquidCheckException = ErrorsOccurred [Filter] -- Unmatched expected errors
-  deriving (Eq, Ord, Show)
 
 ---------------------------------------------------------------------------------
 -- | State and configuration management -----------------------------------------
@@ -141,7 +141,10 @@ plugin = GHC.defaultPlugin {
 
     typecheckPlugin :: [CommandLineOption] -> ModSummary -> TcGblEnv -> TcM TcGblEnv
     typecheckPlugin opts summary gblEnv = liquidPlugin opts gblEnv $ \cfg ->
-      typecheckPluginGo cfg summary gblEnv
+      Ex.catch (typecheckPluginGo cfg summary gblEnv) $ \(e :: SomeException) -> do
+        liftIO $ hPutStrLn stderr $ "LiquidHaskell plugin panics:\n" ++
+          displayExceptionContext (someExceptionContext e)
+        Ex.throwM e
 
     typecheckPluginGo cfg summary gblEnv = do
       logger0 <- getLogger
@@ -149,38 +152,8 @@ plugin = GHC.defaultPlugin {
       GHC.withTiming
         logger (text "LiquidHaskellCPU" <+> brackets (ppr $ ms_mod_name summary)) (const ()) $
         GHC.withTimingWallClock
-          logger (text "LiquidHaskell" <+> brackets (ppr $ ms_mod_name summary)) (const ()) $ do
-        dynFlags <- getDynFlags
-        -- Haddock runs the LH plugin, but it does not expose the annotations of dependencies.
-        -- This makes verification fail, so for now, we disable the plugin when haddock runs it.
-        --
-        -- Detecting if Haddock is running the plugin is not obvious enough. We
-        -- try to see for now if Haddock comments are being collected and if the
-        -- noBackend is set.
-        --
-        -- See https://gitlab.haskell.org/ghc/ghc/-/issues/26761
-        -- and https://github.com/ucsd-progsys/liquidhaskell/issues/2188
-        if gopt Opt_Haddock dynFlags && GHC.backendName (backend dynFlags) == GHC.NoBackend
-          then do
-            -- Warn the user
-            let msg     = PJ.vcat [ PJ.text "LH can't be run with Haddock."
-                                  , PJ.nest 4 $ PJ.text "Documentation will still be created."
-                                  ]
-            let srcLoc  = mkSrcLoc (mkFastString $ ms_hspp_file summary) 1 1
-            let warning = mkWarning (mkSrcSpan srcLoc srcLoc) msg
-            liftIO $ printWarning logger warning
-            pure gblEnv
-          else do
-            newGblEnv <- typecheckHook cfg summary gblEnv
-            case newGblEnv of
-              -- Exit with success if all expected errors were found
-              Left (ErrorsOccurred []) -> pure gblEnv
-              -- Exit with error if there were unmatched expected errors
-              Left (ErrorsOccurred errorFilters) -> do
-                defaultFilterReporter (LH.modSummaryHsFile summary) errorFilters
-                failM
-              Right newGblEnv' ->
-                pure newGblEnv'
+          logger (text "LiquidHaskell" <+> brackets (ppr $ ms_mod_name summary)) (const ()) $
+        fromMaybe gblEnv <$> typecheckHook cfg summary gblEnv
 
     -- We instruct LH to collect timings instead of doing it directly to GHC
     -- This helps work around https://github.com/haskell/cabal/issues/11116
@@ -232,7 +205,7 @@ swapBreadcrumb mod0 new = liftIO $ atomicModifyIORef' breadcrumbsRef $ \breadcru
 
 lhDynFlags :: [CommandLineOption] -> HscEnv -> IO HscEnv
 lhDynFlags _ hscEnv =
-    return hscEnv
+    return $ Iface.installInterfaceHook $ hscEnv
       { hsc_dflags =
           hsc_dflags hscEnv
            -- Ignore-interface-pragmas need to be unset to have access to
@@ -305,7 +278,10 @@ parsedHook _cfg ms parsedResult = do
 --    grab from desugaring a postprocessed version of the typechecked module, so we are
 --    really independent from the \"normal\" compilation pipeline.
 --
-typecheckHook  :: Config -> ModSummary -> TcGblEnv -> TcM (Either LiquidCheckException TcGblEnv)
+-- The return value is Nothing when the module has failed verification. The actual
+-- errors are reported in the TcM monad.
+--
+typecheckHook  :: Config -> ModSummary -> TcGblEnv -> TcM (Maybe TcGblEnv)
 typecheckHook cfg0 ms tcGblEnv = swapBreadcrumb thisModule Nothing >>= \case
   Just (Parsed specComments) ->
     typecheckHook' cfg0 ms tcGblEnv specComments
@@ -313,26 +289,25 @@ typecheckHook cfg0 ms tcGblEnv = swapBreadcrumb thisModule Nothing >>= \case
     -- The module has been verified by an earlier call to the plugin.
     -- This could happen if multiple @-fplugin=LiquidHaskell@ flags are passed to GHC.
     -- See 'Breadcrumb' for more information.
-    pure $ Right tcGblEnv
+    pure $ Just tcGblEnv
   where
     thisModule = ms_mod ms
 
-typecheckHook' :: Config -> ModSummary -> TcGblEnv -> [SpecComment] -> TcM (Either LiquidCheckException TcGblEnv)
+typecheckHook' :: Config -> ModSummary -> TcGblEnv -> [SpecComment] -> TcM (Maybe TcGblEnv)
 typecheckHook' cfg ms tcGblEnv specComments = do
   debugLog $ "We are in module: " <> show (toStableModule thisModule)
 
   case parseSpecComments (coerce specComments) of
-    Left errors ->
-      LH.filterReportErrors thisFile GHC.failM continue (getFilters cfg) Full errors
+    Left errors -> do
+      LH.filterReportErrors thisFile (getFilters cfg) Full errors
+      pure Nothing
     Right specs ->
       liquidCheckModule cfg ms tcGblEnv specs
   where
     thisModule = ms_mod ms
     thisFile = LH.modSummaryHsFile ms
 
-    continue = pure $ Left (ErrorsOccurred [])
-
-liquidCheckModule :: Config -> ModSummary -> TcGblEnv -> [BPspec] -> TcM (Either LiquidCheckException TcGblEnv)
+liquidCheckModule :: Config -> ModSummary -> TcGblEnv -> [BPspec] -> TcM (Maybe TcGblEnv)
 liquidCheckModule cfg0 ms tcg specs = do
   withPragmas cfg0 pragmas $ \cfg -> do
     pipelineData <- do
@@ -378,21 +353,15 @@ serialiseSpec tcGblEnv liquidLib = do
   -- liftIO $ putStrLn "liquidHaskellCheck 9"
   -- ---
 
-  serialisedSpec <- liftIO $ Serialisation.serialiseLiquidLib liquidLib thisModule
-  debugLog $ "Serialised annotation ==> " ++ (O.showSDocUnsafe . O.ppr $ serialisedSpec)
-
-  -- liftIO $ putStrLn "liquidHaskellCheck 10"
-
-  pure $ tcGblEnv { tcg_anns = serialisedSpec : tcg_anns tcGblEnv }
-  where
-    thisModule = tcg_mod tcGblEnv
+  env <- getTopEnv
+  liftIO $ Serialisation.serialiseLiquidLib env liquidLib tcGblEnv
 
 processInputSpec
   :: Config
   -> PipelineData
   -> ModSummary
   -> BareSpecParsed
-  -> TcM (Either LiquidCheckException LiquidLib)
+  -> TcM (Maybe LiquidLib)
 processInputSpec cfg pipelineData modSummary inputSpec = do
   tcg <- getGblEnv
   debugLog $ " Input spec: \n" ++ show (fromBareSpecParsed inputSpec)
@@ -410,11 +379,11 @@ processInputSpec cfg pipelineData modSummary inputSpec = do
 
   -- liftIO $ putStrLn ("liquidHaskellCheck 6: " ++ show isIg)
   if isIgnore inputSpec
-    then pure $ Left (ErrorsOccurred [])
+    then pure Nothing
     else checkLiquidHaskellContext lhContext
 
 liquidHaskellCheckWithConfig
-  :: Config -> PipelineData -> ModSummary -> TcM (Either LiquidCheckException LiquidLib)
+  :: Config -> PipelineData -> ModSummary -> TcM (Maybe LiquidLib)
 liquidHaskellCheckWithConfig cfg pipelineData modSummary = do
   -- Parse the spec comments stored in the pipeline data.
   let inputSpec = snd $
@@ -424,23 +393,15 @@ liquidHaskellCheckWithConfig cfg pipelineData modSummary = do
     `Ex.catch` (\(e :: UserError) -> reportErrs [e])
     `Ex.catch` (\(e :: Error) -> reportErrs [e])
     `Ex.catch` (\(es :: [Error]) -> reportErrs es)
-    `Ex.catch` (\(e :: SomeException) -> do
-                   case Ex.fromException e of
-                     -- Supress the exception thrown by 'failM' when filtering
-                     -- errors
-                     Just GHC.IOEnvFailure -> pure ()
-                     Nothing -> liftIO $ putStrLn $ displayException e
-                   Ex.throwM e)
 
   where
     thisFile = LH.modSummaryHsFile modSummary
     thisModule = ms_mod modSummary
 
-    continue :: TcM (Either LiquidCheckException a)
-    continue = pure $ Left (ErrorsOccurred [])
-
-    reportErrs :: F.PPrint e => [TError e] -> TcM (Either LiquidCheckException a)
-    reportErrs  = LH.filterReportErrors thisFile GHC.failM continue (getFilters cfg) Full
+    reportErrs :: F.PPrint e => [TError e] -> TcM (Maybe LiquidLib)
+    reportErrs xs = do
+      LH.filterReportErrors thisFile (getFilters cfg) Full xs
+      pure Nothing
 
 mkSrcInfo :: LiquidHaskellContext -> TargetInfo -> [CoreBind] -> AnnInfo SpecType -> TypeApplications -> SrcInfo
 mkSrcInfo lhContext targetInfo cbs infTypes typeApps = SrcInfo
@@ -456,19 +417,23 @@ mkSrcInfo lhContext targetInfo cbs infTypes typeApps = SrcInfo
 -- | When the @--refcore@ flag is set, extract Calculus declarations and write
 --   the .ilhb binary. With @--refcore-text@ also write the human-readable .ilh
 --   text dump (debug only).
-checkLiquidHaskellContext :: LiquidHaskellContext -> TcM (Either LiquidCheckException LiquidLib)
+checkLiquidHaskellContext :: LiquidHaskellContext -> TcM (Maybe LiquidLib)
 checkLiquidHaskellContext lhContext = do
   pmr <- processModule lhContext
   case pmr of
-    Left e -> pure $ Left e
-    Right ProcessModuleResult{..} -> do
-      -- Read the extra RefCore result from the same LiquidHaskell check.
-      (out, infTypes, typeApps) <- liftIO $ LH.checkTargetInfoWithRefCore pmrTargetInfo
+    Nothing -> pure Nothing
+    Just ProcessModuleResult{..} -> do
+      -- Call into the existing Liquid interface
+      (programOut, infTypes, typeApps) <- liftIO $ LH.checkTargetInfoWithRefCore pmrTargetInfo
+      refinementOut <- case (o_result programOut, pmrRefinementTargetInfo) of
+        (F.Safe _, Just refinementTargetInfo) -> fst <$> liftIO (LH.checkTargetInfo refinementTargetInfo)
+        _                                     -> pure mempty
+      let out = programOut <> refinementOut
 
       let bareSpec = lhInputSpec lhContext
           cfg     = lhGlobalCfg lhContext
 
-      withPragmas (lhGlobalCfg lhContext) (Ms.pragmas bareSpec) $ \moduleCfg ->  do
+      withPragmas cfg (Ms.pragmas bareSpec) $ \moduleCfg -> do
         let filters = getFilters moduleCfg
             file = LH.modSummaryHsFile $ lhModuleSummary lhContext
         -- Report the outcome of the checking
@@ -480,17 +445,14 @@ checkLiquidHaskellContext lhContext = do
         -- F.Crash is also handled by reportResult and errorLogger
         case o_result out of
           F.Safe _ -> do
-            -- Run RefCore export after reporting SAFE. Extraction stays in
-            -- TcM for its predicate type queries, which operate on copies of
-            -- the checked specifications.
-            when (refcore cfg) $ do
+            when (refcore moduleCfg) $ do
               (calcSource, meta) <- extractCalculus (mkSrcInfo lhContext pmrTargetInfo pmrRefCoreCbs infTypes typeApps)
               liftIO $ do
                 writeIlhBin meta calcSource
-                when (refcoreText cfg) $ writeIlh meta calcSource
-            return $ Right pmrClientLib
+                when (refcoreText moduleCfg) $ writeIlh meta calcSource
+            return $ Just pmrClientLib
           _ | json moduleCfg -> failM
-            | otherwise -> return $ Left $ ErrorsOccurred []
+            | otherwise -> pure Nothing
 
 errorLogger :: FilePath -> [Filter] -> OutputResult -> TcM ()
 errorLogger file filters outputResult = do
@@ -498,8 +460,6 @@ errorLogger file filters outputResult = do
     FilterReportErrorsArgs { errorReporter = \errs ->
                                LH.addTcRnUnknownMessages [(sp, e) | (sp, e) <- errs]
                            , filterReporter = LH.defaultFilterReporter file
-                           , failure = GHC.failM
-                           , continue = pure ()
                            , matchingFilters = LH.reduceFilters (\(src, doc) -> PJ.render doc ++ " at " ++ LH.showPpr src) filters
                            , filters = filters
                            }
@@ -512,30 +472,17 @@ isIgnore sp = any ((== "--skip-module") . F.val) (pragmas sp)
 -- | Working with bare & lifted specs ------------------------------------------
 --------------------------------------------------------------------------------
 
--- | Loads the specs of direct dependencies and /their/ dependencies as well.
-loadDependencies :: Config -> [Module] -> TcM TargetDependencies
+-- | Load direct and transitive specifications, keeping each reference with its
+-- specification while removing configuration-dependent exclusions.
+loadDependencies :: Config -> [Module] -> TcM (HM.HashMap StableModule LoadedSpec)
 loadDependencies currentModuleConfig mods = do
   hscEnv    <- env_top <$> getEnv
-  results   <- SpecFinder.findRelevantSpecs
-                 (excludeAutomaticAssumptionsFor currentModuleConfig) hscEnv mods
-  -- REVIEW: What does reversing the list accomplishes here?
-  let deps = TargetDependencies $ foldl' processResult mempty (reverse results)
+  deps <- SpecFinder.findRelevantSpecs currentModuleConfig hscEnv mods
   redundant <- liftIO $ configToRedundantDependencies hscEnv currentModuleConfig
 
   debugLog $ "Redundant dependencies ==> " ++ show redundant
 
-  pure $ foldl' (flip dropDependency) deps redundant
-  where
-    processResult
-      :: HM.HashMap StableModule LiftedSpec
-      -> SpecFinderResult
-      -> HM.HashMap StableModule LiftedSpec
-    processResult acc (SpecNotFound _mdl) = acc
-    processResult acc (LibFound originalModule lib) =
-      HM.insert
-        (toStableModule originalModule)
-        (libTarget lib)
-        (acc <> getDependencies (libDeps lib))
+  pure $ foldl' (flip HM.delete) deps redundant
 
 data LiquidHaskellContext = LiquidHaskellContext {
     lhGlobalCfg        :: Config
@@ -554,12 +501,14 @@ data ProcessModuleResult = ProcessModuleResult {
   -- ^ The \"client library\" we will serialise on disk into an interface's 'Annotation'.
   , pmrTargetInfo :: TargetInfo
   -- ^ The 'GhcInfo' for the current 'Module' that LiquidHaskell will process.
+  , pmrRefinementTargetInfo :: Maybe TargetInfo
+  -- ^ An isolated target containing only synthetic Boolean refinement checks.
   , pmrRefCoreCbs :: [CoreBind]
   -- ^ Pre-'?'-elimination ANF binds, used by RefCore extraction (--refcore).
   --   Empty unless the @--refcore@ flag is set.
   }
 
-processModule :: LiquidHaskellContext -> TcM (Either LiquidCheckException ProcessModuleResult)
+processModule :: LiquidHaskellContext -> TcM (Maybe ProcessModuleResult)
 processModule LiquidHaskellContext{..} = do
   let modGuts0   = lhModuleGuts
       thisModule = mg_module modGuts0
@@ -569,7 +518,8 @@ processModule LiquidHaskellContext{..} = do
   let bareSpec0       = lhInputSpec
 
   withPragmas lhGlobalCfg (Ms.pragmas bareSpec0) $ \moduleCfg -> do
-    dependencies <- loadDependencies moduleCfg lhRelevantModules
+    selectedDeps <- loadDependencies moduleCfg lhRelevantModules
+    let dependencies = TargetDependencies $ HM.map (\(LoadedSpec _ _ spec) -> spec) selectedDeps
 
     debugLog $ "Found " <> show (HM.size $ getDependencies dependencies) <> " dependencies:"
     when debugLogs $
@@ -621,41 +571,110 @@ processModule LiquidHaskellContext{..} = do
               bareSpec
               dependencies
 
-    let continue = pure $ Left (ErrorsOccurred [])
-        reportErrs :: F.PPrint e => [TError e] -> TcRn (Either LiquidCheckException ProcessModuleResult)
-        reportErrs = LH.filterReportErrors file GHC.failM continue (getFilters moduleCfg) Full
+    let reportErrs :: F.PPrint e => [TError e] -> TcRn (Maybe ProcessModuleResult)
+        reportErrs xs = do
+          LH.filterReportErrors file (getFilters moduleCfg) Full xs
+          pure Nothing
 
     (case result of
       -- Print warnings and errors, aborting the compilation.
       Left diagnostics -> do
         liftIO $ mapM_ (printWarning logger)    (allWarnings diagnostics)
         reportErrs $ allErrors diagnostics
+
       Right ((warnings, targetSpec, liftedSpec), bareSpec) -> do
         liftIO $ mapM_ (printWarning logger) warnings
-        let targetInfo = TargetInfo targetSrc targetSpec
+        (normalizedTargetSrc, normalizedTargetSpec, refinementTargetInfo) <- liftIO $
+          normalizeRefinementChecks moduleCfg hscEnv modGuts targetSrc targetSpec
+        let targetInfo = TargetInfo normalizedTargetSrc normalizedTargetSpec
 
         debugLog $ "bareSpec ==> "   ++ show bareSpec
         debugLog $ "liftedSpec ==> " ++ show liftedSpec
 
-        let clientLib  = mkLiquidLib liftedSpec & addLibDependencies dependencies
+        let dependencyRefs = L.sortOn specModule [ref | LoadedSpec _ ref _ <- HM.elems selectedDeps]
+            clientLib = mkLiquidLib liftedSpec & addLibDependencies dependencyRefs
 
         let result' = ProcessModuleResult {
-              pmrClientLib  = clientLib
+            pmrClientLib  = clientLib
             , pmrTargetInfo = targetInfo
+            , pmrRefinementTargetInfo = refinementTargetInfo
             , pmrRefCoreCbs = refCoreCbs
             }
 
-        pure $ Right result')
+        pure $ Just result')
       `Ex.catch` (\(e :: UserError) -> reportErrs [e])
       `Ex.catch` (\(e :: Error) -> reportErrs [e])
       `Ex.catch` (\(es :: [Error]) -> reportErrs es)
-      `Ex.catch` (\(e :: SomeException) -> do
-                     case Ex.fromException e of
-                       -- Supress the exception thrown by 'failM' when filtering
-                       -- errors
-                       Just GHC.IOEnvFailure -> pure ()
-                       Nothing -> liftIO $ putStrLn $ displayException e
-                     Ex.throwM e)
+
+-- | Prepare the pending 'RefinementCheck' obligations for constraint
+-- generation.  See 'RefinementCheck' for how these checks are constructed and
+-- what their Core expression and Liquid type represent.
+--
+-- "Normalizing" a refinement check means turning its synthetic Core function
+-- into the same top-level, A-normal form expected by the ordinary LiquidHaskell
+-- pipeline.  This function attaches the refinement's source location, creates a
+-- non-recursive binding for each normalized expression, and pairs that binding
+-- with its synthetic Liquid signature.
+--
+-- The normalized bindings are returned in a separate 'TargetInfo'.  In that
+-- isolated target, the module's ordinary asserted signatures become
+-- assumptions (providing the environment in which the predicates occur), and
+-- only the generated Boolean bindings are asserted.  The returned 'TargetSrc'
+-- and 'TargetSpec' describe the ordinary program with the pending checks
+-- removed, so the program and its refinement predicates can be checked in two
+-- independent passes.  'Nothing' is returned when there are no checks.
+normalizeRefinementChecks :: Config -> HscEnv -> ModGuts -> TargetSrc -> TargetSpec -> IO (TargetSrc, TargetSpec, Maybe TargetInfo)
+normalizeRefinementChecks cfg hscEnv modGuts src spec
+  | null checks = pure (src, spec, Nothing)
+  | otherwise = do
+      normalizedCbs <- anormalizeExprBinds cfg hscEnv modGuts (map locatedRefinementExpr checks)
+      let cbs = zipWith locatedRefinementBind checks normalizedCbs
+      let xs = map bindVar cbs
+          refinementSigs = zip xs (map refinementCheckType checks)
+          checkSrc = src
+            { giCbs = cbs
+            , giDefVars = xs
+            , giUseVars = L.nub (readVars cbs ++ giUseVars src)
+            , giImpVars = L.nub (LH.importVars cbs ++ giImpVars src)
+            }
+          -- Keep the checks out of the program's dependency graph. In this
+          -- isolated pass, program signatures are assumptions and only the
+          -- generated Boolean bindings are asserted and checked.
+          checkSpec = spec
+            { gsConfig = quietConfig
+            -- Expected-failure annotations refer to bindings in the ordinary
+            -- program, none of which are checked in this isolated target.
+            , gsTerm = (gsTerm spec) { gsFail = mempty }
+            , gsSig = sig
+            { gsTySigs = refinementSigs
+            , gsAsmSigs = gsTySigs sig ++ gsAsmSigs sig
+            , gsRelation = []
+            , gsAsmRel = []
+            , gsReftChecks = []
+            } }
+          -- Both solver invocations are implementation details. Their results
+          -- are combined and reported once by 'checkLiquidHaskellContext'.
+          programSpec = spec
+            { gsConfig = quietConfig
+            , gsSig = sig { gsReftChecks = [] }
+            }
+      pure (src, programSpec, Just (TargetInfo checkSrc checkSpec))
+  where
+    sig = gsSig spec
+    quietConfig = (gsConfig spec) { loggingVerbosity = Quiet }
+    checks = gsReftChecks sig
+    locatedRefinementExpr check =
+      case LH.fSrcSpan (F.loc (refinementCheckType check)) of
+        RealSrcSpan realSpan _ ->
+          Tick (SourceNote realSpan (LexicalFastString (fsLit "Liquid refinement")))
+            (refinementCheckExpr check)
+        _ -> refinementCheckExpr check
+    locatedRefinementBind check (NonRec x e) =
+      NonRec (setVarName x (setNameLoc (varName x) (LH.fSrcSpan (F.loc (refinementCheckType check))))) e
+    locatedRefinementBind _ _ =
+      GHC.panic "A refinement predicate normalized to a recursive binding"
+    bindVar (NonRec x _) = x
+    bindVar _ = GHC.panic "A refinement predicate normalized to a recursive binding"
 
 makeTargetSrc :: Config
               -> FilePath

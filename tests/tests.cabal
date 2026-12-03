@@ -50,6 +50,11 @@ common common-ghc-options
                       -fkeep-going
                       -O0
                       -no-link
+                      -- We do not need code to be generated
+                      -fno-code
+                      -- but we do need interface files to be written to carry
+                      -- specs from imported modules
+                      -fwrite-interface
     if flag(measure-timings)
       -- We collect timing measures from GHC whenever the plugin runs
       -- Doesn't run when linking in particular. See
@@ -623,7 +628,6 @@ executable errors
                     , DupFunSigs
                     , DupMeasure
                     , ElabLocation
-                    , ElabLocation3
                     , EmptyData
                     , ErrLocation
                     , ErrLocation2
@@ -668,6 +672,12 @@ executable errors
                     , T1498
                     , T2346
                     , T2650
+                    , T2704
+                    , T2704Assume
+                    , T2704Metric
+                    , T2704NoHint
+                    , T2736
+                    , T2737
                     , T773
                     , T774
                     , TerminationExprNum
@@ -988,6 +998,8 @@ executable measure-pos
                     , Ple1Lib
                     , PruneHO
                     , RecordAccessors
+                    , T2528
+                    , T2528Client
                     , Unpack2629
                     , Unpack2695
                     , Using00
@@ -1022,6 +1034,7 @@ executable measure-neg
                     , Ple0
                     , Ple1
                     , Ple1Lib
+                    , T2528
                     , Using00
 
     build-depends:    base
@@ -1050,6 +1063,8 @@ executable datacon-pos
                     , Data02Lib
                     , Date
                     , NewType
+                    , NewType2
+                    , NewType3
                     , T1446
                     , T1473A
                     , T1473B
@@ -1147,9 +1162,11 @@ executable unit-neg
                     , CastedTotality
                     , CharLiterals
                     , CheckedNum
+                    , CheckRefinements
                     , Class1
                     , Class3
                     , Class4
+                    , Coercion2
                     , CompareConstraints
                     , Concat1
                     , Concat2
@@ -1309,6 +1326,7 @@ executable unit-neg
                     , T1659
                     , T1814
                     , T1907
+                    , T2512
                     , T602
                     , T743
                     , T743_mini
@@ -1600,6 +1618,9 @@ executable unit-pos-2
                     , LooLib
                     , LooLibLib
                     , LNot
+                    , T1145a
+                    , T1145b
+                    , T2756
 
     build-depends:    base
                     , liquid-finfield
@@ -1697,6 +1718,7 @@ executable unit-pos-3
                     , T1568
                     , T1571
                     , T1577
+                    , T1583
                     , T1593
                     , T1595
                     , T1597
@@ -1732,9 +1754,11 @@ executable unit-pos-3
                     , T2404
                     , T2446
                     , T2499
+                    , T2512
                     , T2535
                     , T2579
                     , T2619
+                    , T2736
                     , T385
                     , T531
                     , T595a
@@ -1869,6 +1893,7 @@ executable unit-pos-4
                     , Assume
                     , Automate
                     , AutoSize
+                    , AutoSizeMutual
                     , AutoTerm1
                     , AutoTerm
                     , Avg
@@ -1984,6 +2009,7 @@ executable unit-pos-5
 
     other-modules:
                       Poly4
+                    , IgnoreTupleAbsRef
                     , PolySet
                     , PolyBag
                     , Polyfun
@@ -2270,6 +2296,7 @@ executable basic-pos
                     , AssmRefl04
                     , AssmReflFilter
                     , DeadBind00
+                    , DivProps
                     , Float
                     , Inc00
                     , Inc01
@@ -2286,6 +2313,7 @@ executable basic-pos
                     , MeasureOverlapD
                     , MeasureOverlapE
                     , MeasureInvTypeSyn
+                    , NestedInlines
                     , OpaqueRefl01
                     , OpaqueRefl02
                     , OpaqueRefl03A
@@ -2318,6 +2346,8 @@ executable basic-pos
                     , T2349
                     , T2369
                     , TestAdmit
+                    , UnicodeConstraints
+                    , UnicodeSyntax
 
     build-depends:    base
                     , containers
@@ -2699,6 +2729,10 @@ executable typeclass-pos
                     , PNat
                     , SemigroupLib
                     , ConstrainedGADT
+                    , SingleMethod
+                    , HK1
+                    , HK2
+                    , MethodPrefixP
 
     build-depends:    base
                     , liquid-prelude
@@ -2777,6 +2811,7 @@ test-suite tasty
     other-modules:    ErrorFilterReportTests
     hs-source-dirs:   tasty
     build-depends:    base
+                    , mtl
                     , tasty
                     , tasty-hunit
                     , liquidhaskell-boot
