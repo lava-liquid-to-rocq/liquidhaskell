@@ -239,6 +239,7 @@ transExp predicateTypes modId binder = transExpr
     go F.PFalse = pure Calc.ffTm
     go (F.PAtom brel e1 e2) =
       Calc.Bop (transBrel brel) <$> transExpr e1 <*> transExpr e2
+    go term | isAdmitAppliedTo "Admit" term = pure Calc.ttTm
     go (F.EApp f arg) = Calc.App <$> go f <*> transExpr arg
     go (F.ETApp f (F.FVar key))
       | Just types <- IM.lookup key predicateTypes =
@@ -251,7 +252,10 @@ transExp predicateTypes modId binder = transExpr
     go (F.ECon (F.I i)) = pure $ Calc.IntLit i
     go (F.ECon (F.R d)) = pure $ Calc.FloatLit d
     go (F.ECon (F.L str _)) = pure . Calc.StringLit $ show str
-    go (F.PNot form) = Calc.Neg <$> transExpr form
+    go (F.PNot form)
+      | isAdmitAppliedTo "QED" form = pure Calc.ttTm
+      | otherwise = Calc.Neg <$> transExpr form
+    go (F.EBin F.Mod e1 e2) = Calc.Bop Calc.Mod <$> transExpr e1 <*> transExpr e2
     go (F.EBin f e1 e2)
       | Just bop <- M.lookup (F.showpp f) bops =
           Calc.Bop bop <$> transExpr e1 <*> transExpr e2
@@ -262,6 +266,16 @@ transExp predicateTypes modId binder = transExpr
       pure $ Calc.Bop Calc.Or (Calc.mkAnd [cTm, tTm]) (Calc.mkAnd [Calc.Neg cTm, eTm])
     go (F.ESym sym) = unsupported $ "Uninterpreted symbol encountered: " ++ show sym
     go term = unsupported $ "Undefined expr translation: \n" ++ F.showpp term
+
+    -- Inferred refinements can include constant facts from ProofCombinators.
+    -- Match qualified symbols so user-defined names are left alone.
+    isAdmitAppliedTo :: String -> F.Expr -> Bool
+    isAdmitAppliedTo constructor (F.EApp (F.EVar predicate) (F.EVar arg)) =
+      predicate == proofSymbol "isAdmit" && arg == proofSymbol constructor
+      where
+        proofSymbol name = F.symbol ("Language.Haskell.Liquid.ProofCombinators." ++ name)
+    isAdmitAppliedTo _ _ = False
+
     translateType = transType IM.empty modId (ConstrArgsCtx Nothing []) . ofType
     foldOrs [] = Calc.ttTm -- TODO: [LP] An empty disjunction should be false no?
     foldOrs rs = foldl1 (Calc.Bop Calc.Or) rs
@@ -312,7 +326,7 @@ annotatePredicateTypes globals localTypes = traversePredicates annotate
     annotatePredicate tyVars scope (F.PAnd clauses) =
       F.PAnd <$> traverse (annotatePredicate tyVars scope) clauses
     annotatePredicate tyVars scope predicate =
-      case runStateT (walkPredicate True (const (lift Nothing)) (tag candidate) predicate) IM.empty of
+      case runStateT (walkPredicate TypeArgumentQuery (const (lift Nothing)) (tag candidate) predicate) IM.empty of
         Just (query, sites) | not (IM.null sites) -> do
           let usedScope = M.filterWithKey (\x _ -> x `HS.member` free) bindings
               variable resolve sym
@@ -336,7 +350,7 @@ annotatePredicateTypes globals localTypes = traversePredicates annotate
                         pure $ F.ETApp (F.EVar x) (F.FVar key)
                       _ -> pure (F.EVar x)
                 | otherwise = pure (F.EVar x)
-          (predicate', _) <- runStateT (walkPredicate False pure record predicate) 1
+          (predicate', _) <- runStateT (walkPredicate ExportPredicate pure record predicate) 1
           pure predicate'
         _ -> pure predicate
       where
@@ -391,7 +405,7 @@ inferPredicateContext modId globals ty = nub <$> execWriterT (traversePredicates
       pure reft
     inferClause tyVars scope clause
       | not (null tyVars)
-      , Just query <- walkPredicate True (const Nothing) (Just . F.EVar) clause
+      , Just query <- walkPredicate ClassContextQuery (const Nothing) (Just . F.EVar) clause
       , let usedScope = M.filterWithKey (\sym _ -> sym `HS.member` F.syms clause) scope
       , any (not . Ghc.isEmptyVarSet . Ghc.tyCoVarsOfType . toType False) usedScope = do
           let expr = predicateQuery openContext globals tyVars usedScope id query
@@ -467,28 +481,37 @@ predicateQuery qualify globals tyVars scope locate predicate =
       | sym == F.symbol "False" = Ghc.nlHsVar (Ghc.Exact (Ghc.dataConName Ghc.falseDataCon))
       | otherwise = fixExprToHsExpr HS.empty (F.EVar sym)
 
--- | Walk the expression forms supported by the predicate exporter. The query
--- uses LiquidHaskell's wired-in logical equality, including for disequality.
-walkPredicate :: Applicative m => Bool -> (F.Expr -> m F.Expr) -> (F.Symbol -> m F.Expr) -> F.Expr -> m F.Expr
-walkPredicate query unsupportedExpr visit = go
+data PredicateWalk = ExportPredicate | TypeArgumentQuery | ClassContextQuery
+  deriving (Eq)
+
+-- | Walk the expression forms supported by the predicate exporter. Use
+-- LiquidHaskell's logical equality for type arguments and Haskell's class
+-- methods when inferring the class context.
+walkPredicate :: Applicative m => PredicateWalk -> (F.Expr -> m F.Expr) -> (F.Symbol -> m F.Expr) -> F.Expr -> m F.Expr
+walkPredicate mode unsupportedExpr visit = go
   where
     go (F.EVar x) = visit x
     go (F.EApp f x) = F.EApp <$> go f <*> go x
+    go (F.ENeg x) | mode == ClassContextQuery = F.ENeg <$> go x
     go (F.EBin op x y)
-      | not query || F.showpp op `elem` ["+", "-", "*", "/", "*.", "/."] =
+      -- RDiv uses the qualified Haskell (/) in the predicate encoder.
+      | mode == ClassContextQuery, op == F.Div = F.EBin F.RDiv <$> go x <*> go y
+      | mode == ClassContextQuery, op == F.Mod = F.EBin op <$> go x <*> go y
+      | mode == ExportPredicate || op `elem` [F.Plus, F.Minus, F.Times, F.Div, F.RTimes, F.RDiv] =
           F.EBin op <$> go x <*> go y
     go (F.EIte c x y) = F.EIte <$> go c <*> go x <*> go y
     go (F.PAtom op x y)
-      | query, op == F.Eq = equality <$> go x <*> go y
-      | query, op == F.Ne = F.PNot <$> (equality <$> go x <*> go y)
-      | not query || op `elem` [F.Gt, F.Ge, F.Lt, F.Le] = F.PAtom op <$> go x <*> go y
+      | mode == TypeArgumentQuery, op == F.Eq = equality <$> go x <*> go y
+      | mode == TypeArgumentQuery, op == F.Ne = F.PNot <$> (equality <$> go x <*> go y)
+      | mode == ExportPredicate || op `elem` [F.Eq, F.Ne, F.Gt, F.Ge, F.Lt, F.Le] =
+          F.PAtom op <$> go x <*> go y
     go (F.PAnd xs) = F.PAnd <$> traverse go xs
     go (F.POr xs) = F.POr <$> traverse go xs
     go (F.PImp x y) = F.PImp <$> go x <*> go y
     go (F.PIff x y) = F.PIff <$> go x <*> go y
     go (F.PNot x) = F.PNot <$> go x
-    go F.PTrue | query = pure $ F.EVar (F.symbol "True")
-    go F.PFalse | query = pure $ F.EVar (F.symbol "False")
+    go F.PTrue | mode /= ExportPredicate = pure $ F.EVar (F.symbol "True")
+    go F.PFalse | mode /= ExportPredicate = pure $ F.EVar (F.symbol "False")
     go e@(F.ECon (F.I _)) = pure e
     go e@(F.ECon (F.R _)) = pure e
     go e = unsupportedExpr e
