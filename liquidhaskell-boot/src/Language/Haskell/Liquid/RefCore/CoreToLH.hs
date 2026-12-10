@@ -23,8 +23,8 @@ import GHC.Core
 import GHC.Core.Predicate (isClassPred)
 import GHC.Core.Type (splitPiTys, splitTyConApp_maybe)
 import GHC.Types.Literal
-import GHC.Types.Name (getSrcSpan)
-import GHC.Types.Var (Var, varType)
+import GHC.Types.Name (getSrcSpan, isSystemName)
+import GHC.Types.Var (Var, varName, varType)
 import GHC.Utils.Outputable (ppr, showSDocUnsafe)
 import           Language.Haskell.Liquid.GHC.Misc (isDataConId)
 import           Language.Haskell.Liquid.Types.RType (SpecType)
@@ -44,8 +44,8 @@ data Def = Def
     defName :: Id,
     -- -- | the type variable arguments
     -- defTyArgs :: [Id],
-    -- | the argument names
-    defArgs :: [Id],
+    -- | the argument names and whether GHC generated them
+    defArgs :: [(Id, Bool)],
     -- | the translated body
     defBody :: Calc.Expr,
     -- | whether the definition is recursive
@@ -345,10 +345,12 @@ altToClause modId infTypes f (Alt con bs e) =
 -- | Flattens and translate abstractions
 --
 -- > flattenFun(λx1. λx2.…λxn.e) = λx1…xn.trans(e)
-flattenFun :: Id -> ExtractionTypes -> Id -> CoreExpr -> ([Id], Calc.Expr)
+flattenFun :: Id -> ExtractionTypes -> Id -> CoreExpr -> ([(Id, Bool)], Calc.Expr)
 flattenFun modId infTypes f (Lam b e)
   | isId b && isClassPred (varType b) = flattenFun modId infTypes f e
-  | otherwise = first ((stripLegalName modId . show) b :) $ flattenFun modId infTypes f e
+  | otherwise = first ((name, isSystemName (varName b)) :) $ flattenFun modId infTypes f e
+  where
+    name = stripLegalName modId (show b)
 flattenFun modId infTypes f e = ([], trans modId infTypes f e)
 
 {- The following is based on code liquidhaskell-boot Transforms/CoreToLogic -}

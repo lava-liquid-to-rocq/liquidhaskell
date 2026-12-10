@@ -21,13 +21,15 @@ where
 
 import Control.Monad (filterM)
 import Data.Bifunctor (first)
-import Data.List (nub, sortOn)
+import Data.Char (isDigit)
+import Data.List (mapAccumL, nub, sortOn, stripPrefix)
 import Data.Set (fromList, isSubsetOf)
+import qualified Data.Set as Set
 import Data.Tuple.Extra (snd3, thd3)
 -- import Debug.Trace (trace)
 import GHC.Types.Name (getOccString)
 import GHC.Types.Var (Var, varName)
-import qualified Language.Fixpoint.Types as F (Located (..))
+import qualified Language.Fixpoint.Types as F (Located (..), dummySymbol, symbolString)
 import qualified Language.Haskell.Liquid.RefCore.Calculus as Calc
 import Language.Haskell.Liquid.RefCore.CoreToLH (Def (..))
 import Language.Haskell.Liquid.RefCore.Misc
@@ -131,20 +133,32 @@ isLemma = (== "()") . typeName . snd3 . thd3 . Calc.arrs
 
 parseDef :: (Def, Maybe ([Calc.ClassConstraint], Calc.RefType), Bool) -> Calc.Decl
 parseDef (Def dname args body _, Just (context, sig), b) =
-  Calc.Definition dname (map renameClass context) fullTp body b
+  Calc.Definition dname (map renameClass context) fullTp bodyRenamed b
   where
-    sigRenamed = Calc.renameParams args sig
     (originalTyArgs, _, _) = Calc.arrs sig
+    usedNames = Set.unions [fromList (map fst args), Calc.freeVars body, Calc.freeVars sig, localLetNames body]
+    boundNames = Calc.boundVars body `Set.union` Calc.boundVars sig
+    sigBinders = parameterNames sig
+    parameterNames (Calc.FAType _ tp) = Nothing : parameterNames tp
+    parameterNames (Calc.ArrType name _ tp) = Just name : parameterNames tp
+    parameterNames Calc.RefType {} = []
+    (_, argNames) = mapAccumL chooseName usedNames (zip args sigBinders)
+    chooseName used ((coreName, generated), Just specName)
+      | generated, hasSpecName specName, specName /= coreName =
+          let name = if specName `Set.member` used then freshVar specName (used `Set.union` boundNames) else specName
+           in (Set.insert name used, name)
+    chooseName used ((coreName, _), _) = (used, coreName)
+    hasSpecName name =
+      name `notElem` ["", "_", removeIllegalCharacters (F.symbolString F.dummySymbol)]
+        && not (maybe False (all isDigit . removePrefix "x") (stripPrefix "lq_tmp" name))
+    sigRenamed = Calc.renameParams argNames sig
+    bodyRenamed = Calc.substs [(Calc.Rename new, old) | ((old, _), new) <- zip args argNames, old /= new] body
     renames = zip (map Calc.Rename sigTyArgs) originalTyArgs
     renameClass (Calc.ClassConstraint cls types) =
       Calc.ClassConstraint cls (map (Calc.substs renames) types)
     (sigTyArgs, sigArgs, sRes) = signatureToArgsRet sigRenamed
-    fullTp = Calc.mkArrows (sigTyArgs, zip argsNoTyVar sigArgs, retTp)
-    -- argsNoTyVar are the names added on the dependent arrows
-    argsNoTyVar = drop (nbOfForalls sig) args
-      where
-        nbOfForalls (Calc.FAType _ tp) = 1 + nbOfForalls tp
-        nbOfForalls _ = 0
+    termArgs = [name | (name, Just _) <- zip argNames sigBinders]
+    fullTp = Calc.mkArrows (sigTyArgs, zip termArgs sigArgs, retTp)
     retTp =
       if isLemma sigRenamed
         then case sRes of
@@ -152,6 +166,17 @@ parseDef (Def dname args body _, Just (context, sig), b) =
           _ -> error $ "Lemma " ++ dname ++ " has unexpected arrow return type"
         else sRes
 parseDef (Def dname _ _ _, Nothing, _) = error $ "Top-level definition or lemma " ++ dname ++ " without signature is forbidden."
+
+-- A local function's arguments are bound in its annotation and also scope
+-- over its definition. Leave those names and recursive let binders available
+-- to the local definition when choosing names for the outer parameters.
+localLetNames :: Calc.Expr -> Set.Set Id
+localLetNames (Calc.Reft _) = Set.empty
+localLetNames (Calc.Let name tp def body) =
+  Set.insert name (Set.unions [Calc.boundVars tp, localLetNames def, localLetNames body])
+localLetNames (Calc.Case _ branches _) =
+  Set.unions [localLetNames body | (_, Just body) <- branches]
+localLetNames (Calc.QMark def body _) = localLetNames def `Set.union` localLetNames body
 
 -- | replace the names of variables v in refinement types {v:A|p} of arguments x by x
 -- TODO: extend with type variables
