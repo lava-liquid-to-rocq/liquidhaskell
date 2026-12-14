@@ -4,12 +4,14 @@ module Language.Haskell.Liquid.RefCore.Misc where
 import Data.List (intercalate, stripPrefix, uncons, unfoldr)
 import Data.Maybe (fromMaybe)
 import GHC.Core
-import GHC.Types.Var (Var)
+import GHC.Core.Predicate (isClassPred)
+import GHC.Core.Type (splitPiTys)
+import GHC.Types.Var (Var, isNonCoVarId, varType)
 import qualified Data.Map.Strict as M
 import qualified Language.Fixpoint.Types as F
 import qualified Language.Haskell.Liquid.GHC.Misc as GM
 import Language.Haskell.Liquid.Types.RType (SpecType)
-import Language.Haskell.Liquid.RefCore.Names (Id)
+import Language.Haskell.Liquid.RefCore.Names (Id, boolTpName, unitTpName)
 
 -- * Name manipulation
 
@@ -50,7 +52,7 @@ stripLegalName moduleId s = removeIllegalCharacters $ if strip s `elem` rocqRese
 
 -- | Whether a String is a built-in datatype
 isBuiltinDatatype :: Id -> Bool
-isBuiltinDatatype tc = tc == "[]" || tc == "Maybe" || isTuple tc
+isBuiltinDatatype tc = tc `elem` [boolTpName, unitTpName, "()", "[]", "Maybe"] || isTuple tc
   where
     isTuple ('(' : ',' : s) = isTuple' s
     isTuple _ = False
@@ -79,6 +81,18 @@ typeAppSite :: Var -> CoreExpr -> TypeAppSite
 typeAppSite binder expr = (F.symbol binder, GM.showPpr expr)
 
 -- * GHC Core helpers
+
+-- | Ordinary term binders survive extraction. Type parameters and class
+-- evidence are represented separately in declaration schemes.
+isTermBinder :: Var -> Bool
+isTermBinder binder = isNonCoVarId binder && not (isClassPred (varType binder))
+
+-- | Recognize a dictionary by its head's type. The extractor attaches source
+-- ticks to type arguments, so inspecting the type of the whole call is unsafe.
+isClassEvidence :: CoreExpr -> Bool
+isClassEvidence expr = case collectArgsTicks (const True) expr of
+  (Var v, _, _) -> isClassPred (snd (splitPiTys (varType v)))
+  _ -> False
 
 -- | tests whether an GHC bind starts with '$' or '?' and should thus not be translated
 isIgnoredBind :: (Show b) => Bind b -> Bool

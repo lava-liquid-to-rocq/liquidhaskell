@@ -135,7 +135,9 @@ transType predicateTypes modId intCont (RVar (RTV n) ref) =
 -- Functions
 transType predicateTypes modId intCont (RFun f _ arg ret _) =
   -- trace ("transType RFun" ++ show func) $
-  Calc.ArrType x argTp' retTp'
+  if isClassType arg
+    then unsupported "Class constraints require a declaration signature"
+    else Calc.ArrType x argTp' retTp'
   where
     x = transVarName modId f
     argTp' = transType predicateTypes modId intCont arg

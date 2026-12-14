@@ -21,7 +21,7 @@ import Text.PrettyPrint.HughesPJClass hiding (first)
 import Debug.Trace (trace)
 import GHC.Core
 import GHC.Core.Predicate (isClassPred)
-import GHC.Core.Type (splitPiTys, splitTyConApp_maybe)
+import GHC.Core.Type (splitTyConApp_maybe)
 import GHC.Types.Literal
 import GHC.Types.Name (getSrcSpan, isSystemName)
 import GHC.Types.Var (Var, varName, varType)
@@ -170,15 +170,11 @@ flattenCoreApp modId infTypes f e =
           _ -> second ReftHead . extractLets $ trans modId infTypes f hd
    in (letBinderHd . letBindersArgs, (appHd, sArgs))
   where
-    -- Generic calls use the implicit class context on their declarations.
+    -- Calls to definitions and constructors use their implicit class context.
     -- Primitive operators and proof combinators still recognize Core evidence.
-    termArgs (VarHead (HGeneric _)) = filter keep
-      where
-        -- Use the head's pre-existing type. The extraction copy can have
-        -- marked type applications that GHC's exprType cannot inspect.
-        keep arg = case collectArgsTicks (const True) arg of
-          (Var v, _, _) -> not (isClassPred (snd (splitPiTys (varType v))))
-          _ -> True
+    termArgs (VarHead (HGeneric _)) = filter (not . isClassEvidence)
+    termArgs (VarHead (HDC _)) = filter (not . isClassEvidence)
+    termArgs (ReftHead _) = filter (not . isClassEvidence)
     termArgs _ = id
     -- Flattens an application
     apps :: CoreExpr -> (CoreExpr, [CoreExpr])
@@ -292,6 +288,7 @@ transLet :: Id -> ExtractionTypes -> Id -> CoreBind -> CoreExpr -> Calc.Expr
 transLet modId infTypes f bind body =
   let (x, ex) = deconstructBind bind
    in case ex of
+        _ | isClassPred (varType x) -> trans modId infTypes f body
         Lit {} -> trans modId infTypes f body -- ignore let lit (part of patError)
         _ ->
           -- Since λ-abstractions are encoded in lets, we simply rename the
@@ -305,7 +302,9 @@ transLet modId infTypes f bind body =
                 (trans modId infTypes f ex')
                 (trans modId infTypes f body)
   where
-    collectLambdas (Lam y e) = first ((stripLegalName modId $ show y) :) $ collectLambdas e
+    collectLambdas (Lam y e)
+      | isTermBinder y = first ((stripLegalName modId $ show y) :) $ collectLambdas e
+      | otherwise = error ("RefCore: local binding in " ++ f ++ " requires a monomorphic refinement type")
     collectLambdas e = ([], e)
 
 -- | Trivial translation of literals
@@ -334,7 +333,7 @@ binderType (ExtractionTypes _ (AI infTypes) _) x =
 -- | Straightforward translation of Haskell cases
 altToClause :: Id -> ExtractionTypes -> Id -> CoreAlt -> Branch
 altToClause modId infTypes f (Alt con bs e) =
-  ((go con, map (\b -> (stripLegalName modId $ show b, False)) bs), Just (trans modId infTypes f e))
+  ((go con, [(stripLegalName modId (show b), False) | b <- bs, isTermBinder b]), Just (trans modId infTypes f e))
   where
     go :: AltCon -> String
     -- NOTE: was `show dc`, but no show instance for DataCon

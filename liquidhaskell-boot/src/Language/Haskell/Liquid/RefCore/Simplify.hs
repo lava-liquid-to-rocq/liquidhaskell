@@ -28,7 +28,7 @@ import GHC.Types.Var
 -- needed for Show Var instance
 import Language.Haskell.Liquid.GHC.Misc (isPredExpr)
 
-import Language.Haskell.Liquid.RefCore.Misc (TypeApplications, showStripped, typeAppSite)
+import Language.Haskell.Liquid.RefCore.Misc (TypeApplications, isClassEvidence, isTermBinder, showStripped, typeAppSite)
 
 -- The markers are put on the extractor's private Core copy, never on the
 -- program sent to LiquidHaskell. They keep the occurrence attached to its
@@ -100,7 +100,7 @@ prepareBind dataDecls solved bind =
         branchScope = case con of
           DataAlt dc ->
             let matched = constructorValue (F.symbol (dataConName dc))
-                  [F.EVar (F.symbol field) | field <- binders, isNonCoVarId field]
+                  [F.EVar (F.symbol field) | field <- binders, isTermBinder field]
              in innerScope { predicateValues = M.insert (F.symbol scrutinee) matched (predicateValues innerScope) }
           _ -> innerScope
 
@@ -142,7 +142,7 @@ knownValue _ (Lit (LitNumber _ n)) = Just (F.ECon (F.I n))
 knownValue scope expr
   | (Var var, args, _) <- collectArgsTicks (const True) expr
   , Just dc <- isDataConId_maybe var
-  , Just values <- traverse (knownValue scope) [arg | arg <- args, not (isTypeArg arg)] =
+  , Just values <- traverse (knownValue scope) [arg | arg <- args, not (isTyCoArg arg || isClassEvidence arg)] =
       Just (constructorValue (F.symbol (dataConName dc)) values)
   | (Var var, [], _) <- collectArgsTicks (const True) expr =
       let symbol = F.symbol var
