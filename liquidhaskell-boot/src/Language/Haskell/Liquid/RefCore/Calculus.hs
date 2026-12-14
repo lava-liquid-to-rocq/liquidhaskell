@@ -5,12 +5,14 @@
 {-# LANGUAGE OrPatterns #-}
 {-# LANGUAGE OverloadedStrings #-}
 
--- | Grammars, printer and suable functions for ILH
+-- | Grammar, pretty printing and substitution for RefCore
 module Language.Haskell.Liquid.RefCore.Calculus
   ( -- * Grammar
     Builtin (..),
     BaseType (..),
     RefType (..),
+    QualifiedType (..),
+    TypeScheme (..),
     Decl (..),
     ClassConstraint (..),
     Expr (..),
@@ -40,9 +42,12 @@ module Language.Haskell.Liquid.RefCore.Calculus
     isTrivial,
     arrs,
     mkArrows,
+    splitScheme,
+    mkScheme,
     apps,
     mkApplications,
     renameParams,
+    renameSchemeParams,
 
     -- * Free variables and substitution
     Subable (..),
@@ -66,7 +71,6 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (isNothing)
 import Data.Set (Set)
 import qualified Data.Set as Set
-import Data.Tuple.Extra (first3, second3)
 import GHC.Generics (Generic)
 import Language.Haskell.Liquid.RefCore.Names (Id, boolTpName, consTmName, ffTmName, freshVar, listTpName, nilTmName, ttTmName, unitTmName, unitTpName)
 import Text.PrettyPrint
@@ -92,33 +96,46 @@ data BaseType = Builtin Builtin | TC Id [RefType] | TyVar Id deriving (Data, Eq,
 
 -- | Refinement types
 --
--- > R ::= {x: A | r} | x:Rx -> R | ∀α, R
+-- > R ::= {x: A | r} | x:Rx -> R
 data RefType
   = RefType Id BaseType Reft
   | ArrType Id RefType RefType
-  | FAType Id RefType
+  deriving (Data, Show, Generic, Binary)
+
+-- | A refinement type with an optional class context (the empty list is unqualified).
+--
+-- > ρ ::= R | q* => R
+data QualifiedType = QualifiedType [ClassConstraint] RefType
+  deriving (Data, Eq, Show, Generic, Binary)
+
+-- | A qualified type with prenex quantification.
+--
+-- > S ::= ρ | ∀α, S
+data TypeScheme
+  = Scheme QualifiedType
+  | FAType Id TypeScheme
   deriving (Data, Show, Generic, Binary)
 
 -- ** Declaration-level grammar
 
 -- | Declarations
 --
--- > D ::= data tc α* [constraints] := (C :: R)*
--- >     | (reflect)? def f [constraints] :: R := e
+-- > D ::= data tc α* [constraints] := (C :: S)*
+-- >     | (reflect)? def f :: S := e
 data Decl
   = -- | Datatype name, parameters, class context, and constructor signatures.
-    Data Id [Id] [ClassConstraint] [(Id, RefType)]
-  | -- | (function) definition: name, class context, type, body, is it reflected
-    Definition Id [ClassConstraint] RefType Expr Bool
+    Data Id [Id] [ClassConstraint] [(Id, TypeScheme)]
+  | -- | Function name, type scheme, body, and whether it is reflected.
+    Definition Id TypeScheme Expr Bool
   | -- | imported module: module name and its declarations
     Import Id [Decl]
   deriving (Data, Eq, Show, Generic, Binary)
 
--- | A class applied to its arguments. The argument types have trivial refinements.
+-- | A class applied to its arguments
 data ClassConstraint = ClassConstraint Id [RefType]
   deriving (Data, Eq, Show, Generic, Binary)
 
--- TODO: make QMark, equality (and others?) actually polymorphic
+-- TODO: make proof operators polymorphic
 
 -- | Structural expressions
 --
@@ -146,8 +163,8 @@ data Expr
 --   Variables are annotated with their localization and,
 --   if they are a function type, with their unrefined return type
 --
--- > v ::= x/(A,loc)
--- > r ::= v
+-- > var ::= x/(A,loc)
+-- > r ::= var
 -- >     | lit ∈ B
 -- >     | C
 -- >     | r r
@@ -156,6 +173,8 @@ data Expr
 -- >     | r `op` r
 -- >     | r `pop` r
 -- >     | inj(v, R)
+-- >     | proj(r)
+-- >     | sub(r, R, R)
 data Reft
   = Var TermVar
   | StringLit String
@@ -262,17 +281,23 @@ isTrivial (Bop And r1 r2) = isTrivial r1 && isTrivial r2
 isTrivial (Bop Or r1 r2) = isTrivial r1 || isTrivial r2
 isTrivial _ = False
 
--- | arrs(R) := forall (α_j)_{j ≤ m}, (x_i:R_i)_{i ≤ n} -> R' where n is maximal
-arrs :: RefType -> ([Id], [(Id, RefType)], (Id, BaseType, Reft))
-arrs (RefType x a r) = ([], [], (x, a, r))
-arrs (ArrType x tpx tp) = ((x, tpx) :) `second3` arrs tp
-arrs (FAType α tp) = (α :) `first3` arrs tp
+-- | Split off the arguments of a refinement type.
+arrs :: RefType -> ([(Id, RefType)], (Id, BaseType, Reft))
+arrs (RefType x a r) = ([], (x, a, r))
+arrs (ArrType x tpx tp) = first ((x, tpx) :) (arrs tp)
 
--- | Inverse operation of arrs
-mkArrows :: ([Id], [(Id, RefType)], RefType) -> RefType
-mkArrows (αs, args, ret) =
-  let monoArrow = foldr (\(n, t) acc -> ArrType n t acc) ret args
-   in foldr FAType monoArrow αs
+-- | Build a refinement type from its arguments and result.
+mkArrows :: [(Id, RefType)] -> RefType -> RefType
+mkArrows args ret = foldr (uncurry ArrType) ret args
+
+-- | Split off the quantified type variables of a scheme, in binder order.
+splitScheme :: TypeScheme -> ([Id], QualifiedType)
+splitScheme (Scheme tp) = ([], tp)
+splitScheme (FAType α tp) = first (α :) (splitScheme tp)
+
+-- | Quantify a qualified type over the given type variables.
+mkScheme :: [Id] -> QualifiedType -> TypeScheme
+mkScheme αs tp = foldr FAType (Scheme tp) αs
 
 -- | Flattens an application
 apps :: Reft -> (Reft, [RefType], [Reft])
@@ -288,36 +313,25 @@ apps tm = (tm, [], [])
 mkApplications :: Reft -> [RefType] -> [Reft] -> Reft
 mkApplications hd tpArgs args = foldl App (foldl TyApp hd tpArgs) args
 
--- | Rename all the arguments of an arrow:
---
--- > renameParams([β,y1,y2], ∀α, x1:{x1:α | True} -> x2:{x2:α | x1 == x2} -> {v:α | v = x1 + x2})
--- >   = ∀β, y1:{x1:β | True} -> y2:{x2:β | y1 == x2} -> {v:β | v = y1 + y2}
+-- | Rename the arguments of a refinement type, including uses in later types.
 renameParams :: [Id] -> RefType -> RefType
--- renameParams ys tp | trace (render $ "renameParams (" <> pPrint ys <> comma <+> pPrint tp <> ")") False = undefined
-renameParams = aux []
-  where
-    aux :: [(Id, Id)] -> [Id] -> RefType -> RefType
-    -- aux σ ys tp | trace (render $ "renameParams.aux (" <+> pPrint σ <> comma <+> pPrint ys <> comma <+> pPrint tp <> ")") False = undefined
-    aux σ [] tp = renames σ tp
-    aux σ _ tp@(RefType {}) = renames σ tp
-    aux σ (β : ys) (FAType α tp)
-      | α `notElem` freeTypeVars tp || α == β =
-          FAType α (aux σ ys tp)
-    aux σ (y : ys) (ArrType x tpx tp)
-      | x `notElem` freeTermVars tp || x == y =
-          ArrType y (renames σ tpx) (aux σ ys tp)
-    -- NOTE: we could handle some of the error cases by applying the
-    -- substitutions globally for each binder, or by traversing the type in the
-    -- opposite direction. But with reasonable namings that should not be necessary
-    aux _ (β : _) (FAType α tp)
-      | β `elem` freeVars tp =
-          error . render $ "Name clash while renaming variable" <+> text α <+> "to" <+> text β <+> "in" <+> pPrint tp
-    aux _ (y : _) tp0@(ArrType x _ tp)
-      | y `elem` freeVars tp =
-          error . render $ "Name clash while renaming variable" <+> text x <+> "to" <+> text y <+> "in" <+> pPrint tp0
-    aux σ (β : ys) (FAType α tp) = FAType β (aux ((β, α) : σ) ys tp)
-    aux σ (y : ys) (ArrType x tpx tp) = ArrType y (renames σ tpx) (aux ((y, x) : σ) ys tp)
-    renames σ = substs (map (first Rename) σ)
+renameParams (y : ys) tp0@(ArrType x tpx tp)
+  | x == y = ArrType x tpx (renameParams ys tp)
+  | y `Set.member` freeVars tp =
+      error . render $ "Name clash while renaming variable" <+> text x <+> "to" <+> text y <+> "in" <+> pPrint tp0
+  | otherwise = ArrType y tpx (renameParams ys (subst (Rename y) x tp))
+renameParams _ tp = tp
+
+-- | Rename the quantified variables of a scheme, then its term parameters.
+renameSchemeParams :: [Id] -> TypeScheme -> TypeScheme
+renameSchemeParams [] tp = tp
+renameSchemeParams (β : ys) tp0@(FAType α tp)
+  | α == β = FAType α (renameSchemeParams ys tp)
+  | β `Set.member` freeVars tp =
+      error . render $ "Name clash while renaming variable" <+> text α <+> "to" <+> text β <+> "in" <+> pPrint tp0
+  | otherwise = FAType β (renameSchemeParams ys (subst (Rename β) α tp))
+renameSchemeParams ys (Scheme (QualifiedType context tp)) =
+  Scheme (QualifiedType context (renameParams ys tp))
 
 -- ** Substitution and free variables
 
@@ -401,8 +415,9 @@ instance HasVars Reft where
   subst r' x (Pop pop r1 r2) = Pop pop (subst r' x r1) (subst r' x r2)
   subst r' x (Sub r tps tpt) = Sub (subst r' x r) (subst r' x tps) (subst r' x tpt)
   subst (TermSub r) x (Inj (TermVar y _ _) _) | x == y = r
-  subst (Rename z) x (Inj (TermVar y tp loc) target) | x == y =
-    Inj (TermVar z tp loc) (subst (Rename z) x target)
+  subst (Rename z) x (Inj (TermVar y tp loc) target)
+    | x == y =
+        Inj (TermVar z tp loc) (subst (Rename z) x target)
   subst s x (Inj v tp) = Inj v (subst s x tp)
   subst r' x (Proj kind r) = Proj kind (subst r' x r)
 
@@ -458,17 +473,41 @@ instance HasVars RefType where
         TC _ tps -> freeVarsMap tps
         TyVar α -> Map.singleton α Nothing
   freeVarsMap (ArrType x tpx tp) = freeVarsMap tpx `Map.union` Map.delete x (freeVarsMap tp)
-  freeVarsMap (FAType α tp) = Map.delete α (freeVarsMap tp)
 
   boundVars (RefType x tp r) = Set.unions [Set.singleton x, bvtp, boundVars r]
     where
       bvtp = case tp of
-        (Builtin _; TC {}) -> Set.empty
-        TyVar α -> Set.singleton α
+        TC _ tps -> boundVars tps
+        (Builtin _; TyVar _) -> Set.empty
   boundVars (ArrType x tpx tp) = Set.singleton x `Set.union` boundVars [tpx, tp]
-  boundVars (FAType α tp) = Set.singleton α `Set.union` boundVars tp
 
   subst s α tp = substInType False s α tp
+
+instance HasVars ClassConstraint where
+  freeVarsMap (ClassConstraint _ args) = freeVarsMap args
+  boundVars (ClassConstraint _ args) = boundVars args
+  subst r x (ClassConstraint cls args) = ClassConstraint cls (subst r x args)
+
+instance HasVars QualifiedType where
+  freeVarsMap (QualifiedType context tp) = freeVarsMap context `Map.union` freeVarsMap tp
+  boundVars (QualifiedType context tp) = boundVars context `Set.union` boundVars tp
+  subst r x (QualifiedType context tp) = QualifiedType (subst r x context) (subst r x tp)
+
+instance HasVars TypeScheme where
+  freeVarsMap (Scheme tp) = freeVarsMap tp
+  freeVarsMap (FAType α tp) = Map.delete α (freeVarsMap tp)
+
+  boundVars (Scheme tp) = boundVars tp
+  boundVars (FAType α tp) = Set.insert α (boundVars tp)
+
+  subst r x (Scheme tp) = Scheme (subst r x tp)
+  subst r x scheme@(FAType α tp)
+    | α == x || x `Set.notMember` freeVars tp = scheme
+    | α `Set.member` subableFreeVars r =
+        FAType β (substs [(r, x), (Rename β, α)] tp)
+    | otherwise = FAType α (subst r x tp)
+    where
+      β = freshVar α (Set.unions [subableFreeVars r, freeVars tp, boundVars tp])
 
 -- Auxiliary function for substitution using a boolean to indicate whether we
 -- are substitution the type argument of a type constructor
@@ -488,30 +527,27 @@ substInType underTC (TypeSub tp) α tp0@(RefType x (TyVar α') rx) | α == α' =
             ( render $
                 "TODO: trying to replace type variable with non-trivial refinement for arrow type: {" <> pPrint tp <> "/" <> text α <> "}" <+> pPrint tp0
             )
-    FAType {} -> error "Forall found inside refined type (subst instance for RefType)"
   where
     keepTrue (Builtin _) = underTC
     keepTrue b = underTC && b `elem` builtinTCs
-substInType _ r x (RefType y b reft) =
-  if y == x then RefType y bSubbed reft else RefType y bSubbed (subst r x reft)
+substInType _ r x (RefType y b reft)
+  | y == x = RefType y bSubbed reft
+  | y `Set.member` subableFreeVars r && x `Set.member` freeVars reft =
+      RefType z bSubbed (substs [(r, x), (Rename z, y)] reft)
+  | otherwise = RefType y bSubbed (subst r x reft)
   where
+    z = freshVar y (Set.unions [subableFreeVars r, freeVars reft, boundVars reft])
     bSubbed = case b of
       TC tc tps -> TC tc (map (substInType True r x) tps)
-      (TyVar _; Builtin _) -> b
+      TyVar α | α == x, Rename β <- r -> TyVar β
+      _ -> b
 substInType underTC r x (ArrType y tpy tp')
   | y == x = ArrType y (substInType underTC r x tpy) tp'
   | y `Set.member` subableFreeVars r && x `Set.member` freeVars tp' =
       ArrType z (substInType underTC r x tpy) (substs [(r, x), (Rename z, y)] tp')
   | otherwise = ArrType y (substInType underTC r x tpy) (substInType underTC r x tp')
   where
-    z = freshVar y (subableFreeVars r `Set.union` freeVars (ArrType y tpy tp'))
-substInType underTC r x tp@(FAType α tp')
-  | α == x = tp
-  | α `Set.member` subableFreeVars r =
-      FAType α' (substs [(r, x), (Rename α', α)] tp')
-  | otherwise = FAType α (substInType underTC r x tp')
-  where
-    α' = freshVar α (subableFreeVars r `Set.union` freeVars tp)
+    z = freshVar y (Set.unions [subableFreeVars r, freeVars tp', boundVars tp'])
 
 instance (HasVars a) => HasVars [a] where
   freeVarsMap tms = Map.unions $ map freeVarsMap tms
@@ -541,6 +577,10 @@ instance Eq RefType where
     let z = fresh x [tp1, tp2]
         (α1, α2) = if x /= y then ([(Rename z, x)], [(Rename z, y)]) else ([], [])
      in tpx == tpy && substs α1 tp1' == substs α2 tp2'
+  _ == _ = False
+
+instance Eq TypeScheme where
+  Scheme tp1 == Scheme tp2 = tp1 == tp2
   tp1@(FAType x tp1') == tp2@(FAType y tp2') =
     let z = fresh x [tp1, tp2]
         (α1, α2) = if x /= y then ([(Rename z, x)], [(Rename z, y)]) else ([], [])
@@ -620,7 +660,14 @@ instance Pretty RefType where
     braces (text x <> colon <+> pPrint a <+> char '|' <+> pPrint r)
   pPrintPrec l p (ArrType x tpx tp) =
     maybeParens (p > arrPrec) $ sep [text x <> colon <+> pPrintPrec l (arrPrec + 1) tpx, "->" <+> pPrintPrec l arrPrec tp]
-  pPrintPrec _ _ (FAType α tp) = sep ["∀" <> text α <> comma, pPrint tp]
+
+instance Pretty QualifiedType where
+  pPrint (QualifiedType [] tp) = pPrint tp
+  pPrint (QualifiedType context tp) = sep [ppClassContext context <+> "=>", pPrint tp]
+
+instance Pretty TypeScheme where
+  pPrint (Scheme tp) = pPrint tp
+  pPrint (FAType α tp) = sep ["∀" <> text α <> comma, pPrint tp]
 
 instance Pretty Decl where
   pPrint (Data tc αs context constrs) =
@@ -628,11 +675,11 @@ instance Pretty Decl where
     where
       ppTC = "data" <+> hsep (map text (tc : αs)) <+> ppClassContext context <+> ":="
       ppConstr (c, tpc) = text c <+> "::" <+> pPrint tpc
-  pPrint (Definition f context tp e isRefl) =
+  pPrint (Definition f tp e isRefl) =
     sep [ppRefl <+> ppF, nest identNb (pPrint e)]
     where
       ppRefl = if isRefl then "refl" else empty
-      ppF = "def" <+> text f <+> ppClassContext context <+> "::" <+> pPrint tp <+> ":="
+      ppF = "def" <+> text f <+> "::" <+> pPrint tp <+> ":="
   pPrint (Import modName decls) =
     vcat $ ("import" <+> text modName) : map (nest identNb . pPrint) decls
 
