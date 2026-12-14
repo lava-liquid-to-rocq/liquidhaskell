@@ -115,7 +115,6 @@ parseConstrPred modId symb = case split '$' $ F.showpp symb of
 --
 -- > transType(RVar n ref) = {x: x | transRef(x,ref)} -- where x = showName n
 -- > transType({f: (arg -> ret) | ref}) = {f: (x:transType(arg) -> transType(ret)) | transRef(x,ref)} -- where transType(arg) = {x:_ | _}
--- > transType(RAllT (RVar n _) typ ref) = {x:tp | transRef(x,ref)} -- where transType(typ) = {_:tp | _} and x = showName n
 -- > transType(PType (PV n _ _ _) typ) = {n:tp | true} -- where transType(typ) = {_:tp | _}
 -- > transType(RApp f _ _ reft) = {x: (transCon f) | transRef(x,reft)} -- where reft = {x: _ | _}
 transType :: PredicateTypes -> Id -> InternalCont -> SpecType -> Calc.RefType
@@ -141,9 +140,7 @@ transType predicateTypes modId intCont (RFun f _ arg ret _) =
     x = transVarName modId f
     argTp' = transType predicateTypes modId intCont arg
     retTp' = transType predicateTypes modId intCont ret
--- Forall
-transType predicateTypes modId intCont (RAllT (RTVar (RTV n) _) typ _) =
-  Calc.FAType (getOccString n) (transType predicateTypes modId intCont typ)
+transType _ _ _ RAllT {} = unsupported "Quantified types require a declaration signature"
 -- Abstract refinements
 transType predicateTypes modId intCont (RAllP (PV n _ _) typ) =
   wrapWith x Calc.ttTm (transType predicateTypes modId intCont typ)
@@ -176,8 +173,6 @@ transType _ _ _ (RHole {}) = unsupported "transType: unsupported RHole"
 wrapWith :: Id -> Calc.Reft -> Calc.RefType -> Calc.RefType
 wrapWith x reft (Calc.RefType _ tp _) = Calc.RefType x tp reft
 wrapWith x reft arr@Calc.ArrType {} = Calc.ArrType x arr (Calc.RefType "_" Calc.unitTp reft)
--- TODO: this case
-wrapWith _ _ (Calc.FAType {}) = unsupported "wrapWith: unsupported FAType"
 
 showName :: (Show a) => Id -> a -> String
 showName modId = transVarName modId . show
@@ -301,9 +296,13 @@ transFun predicateTypes modId fO spTp = transType predicateTypes modId intCont s
   where
     intCont = ConstrArgsCtx (stripLegalName modId <$> fO) []
 
--- | Translation of a specification of LH SpecType
-transSig :: PredicateTypes -> Id -> Maybe Id -> SpecType -> Calc.RefType
-transSig = transFun
+-- | Translate a declaration signature with its class arguments already extracted.
+transSig :: PredicateTypes -> Id -> Maybe Id -> [Calc.ClassConstraint] -> SpecType -> Calc.TypeScheme
+transSig predicateTypes modId name context = go (transFun predicateTypes modId name)
+  where
+    go _ (RAllT (RTVar (RTV n) _) body _) = Calc.FAType (getOccString n) (go transBody body)
+    go translate ty = Calc.Scheme (Calc.QualifiedType context (translate ty))
+    transBody = transType predicateTypes modId (ConstrArgsCtx (stripLegalName modId <$> name) [])
 
 -- | ETApp nodes in the exporter's copies of the specs refer to this table.
 -- Fixpoint's sort field is used only as a key. The payload is the GHC type.

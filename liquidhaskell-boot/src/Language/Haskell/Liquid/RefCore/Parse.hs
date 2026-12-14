@@ -22,10 +22,11 @@ where
 import Control.Monad (filterM)
 import Data.Bifunctor (first)
 import Data.Char (isDigit)
-import Data.List (mapAccumL, nub, sortOn, stripPrefix)
+import Data.List (mapAccumL, nub, partition, sortOn, stripPrefix)
+import Data.Maybe (fromMaybe)
 import Data.Set (fromList, isSubsetOf)
 import qualified Data.Set as Set
-import Data.Tuple.Extra (snd3, thd3)
+import Data.Tuple.Extra (snd3)
 -- import Debug.Trace (trace)
 import GHC.Types.Name (getOccString)
 import GHC.Types.Var (Var, varName)
@@ -65,14 +66,16 @@ parsePData predicateTypes modId (PData cs typConstrs contexts) =
   map mkData (filter (not . isBuiltinDatatype . fst) typeNames)
   where
     -- translate each branch
-    constrs :: [(Id, Calc.RefType)]
+    constrs :: [(Id, Calc.TypeScheme)]
     constrs = map (parseSpec . parseToSpecPair modId) cs
     parseSpec (c, sig) =
-      let sigT = SLH.transSig predicateTypes modId (Just c) sig
-          (αs, args', ret) = signatureToArgsRet sigT
+      let context = fromMaybe [] (lookup c byName)
+          (αs, Calc.QualifiedType constraints tp) =
+            Calc.splitScheme (SLH.transSig predicateTypes modId (Just c) context sig)
+          (args', ret) = signatureToArgsRet tp
           args_ = map defaultBind args'
           args = mkDistinct args_
-       in (c, Calc.mkArrows (αs, args, ret))
+       in (c, Calc.mkScheme αs (Calc.QualifiedType constraints (Calc.mkArrows args ret)))
     mkDistinct [] = []
     mkDistinct ((x, xData) : tl) = (x, xData) : mkDistinct (map (first (\y -> if y == x then y ++ "_" else y)) tl)
     -- we translate every type constructor that is not already built-in
@@ -81,32 +84,36 @@ parsePData predicateTypes modId (PData cs typConstrs contexts) =
         (\(LhLib.TyConP _ con αs _ _ _ _) -> (SLH.showppStripped modId con, map (\(LhLib.RTV α) -> getOccString α) αs))
         typConstrs
     -- find the translated branches corresponding to typeName
-    getConstrs :: Id -> [(Id, Calc.RefType)]
-    getConstrs typeName = filter (isConstrOf typeName . snd3 . thd3 . Calc.arrs . snd) constrs
+    getConstrs :: Id -> [(Id, Calc.TypeScheme)]
+    getConstrs typeName = filter (isConstrOf typeName . resultType . snd) constrs
+    resultType scheme =
+      let (_, Calc.QualifiedType _ tp) = Calc.splitScheme scheme
+       in snd3 (snd (Calc.arrs tp))
     isConstrOf typeName (Calc.TC n _) = n == typeName
     isConstrOf _ (Calc.Builtin _; Calc.TyVar _) = False
     -- Assemble typeName and the corresponding translated branches
     byName = [(stripLegalName modId (show (varName v)), ctx) | (v, ctx) <- contexts]
-    mkData (typeName, vars) = Calc.Data typeName vars (nub (concatMap classContext branches)) branches
+    mkData (typeName, vars) = Calc.Data typeName vars (nub (concat contexts')) branches
       where
-        branches = sortOn fst (getConstrs typeName)
-        classContext (ctor, tp) =
-          let (_, _, (_, result, _)) = Calc.arrs tp
+        (contexts', branches) = unzip (map splitContext (sortOn fst (getConstrs typeName)))
+        splitContext (ctor, scheme) =
+          let (αs, Calc.QualifiedType context tp) = Calc.splitScheme scheme
+              (_, (_, result, _)) = Calc.arrs tp
               instantiation = case result of
                 Calc.TC _ args ->
                   [(Calc.Rename param, v) | (param, Calc.RefType _ (Calc.TyVar v) _) <- zip vars args]
                 _ -> []
-              rename (Calc.ClassConstraint cls args) =
-                Calc.ClassConstraint cls (map (Calc.substs instantiation) args)
               -- The datatype context can bind only parameters of the result.
-              mentionsOnlyParameters (Calc.ClassConstraint _ args) =
-                Calc.freeVars args `isSubsetOf` fromList (map snd instantiation)
-           in map rename (filter mentionsOnlyParameters (maybe [] id (lookup ctor byName)))
+              mentionsOnlyParameters constraint =
+                Calc.freeVars constraint `isSubsetOf` fromList (map snd instantiation)
+              (datatypeContext, ctorContext) = partition mentionsOnlyParameters context
+              scopedContext = filter (\constraint -> Calc.freeVars constraint `isSubsetOf` fromList αs) ctorContext
+           in (map (Calc.substs instantiation) datatypeContext, (ctor, Calc.mkScheme αs (Calc.QualifiedType scopedContext tp)))
 
 -- ** translating the intermediate data structures to 'Calc.Decl's
 
 -- | combine the defs and lemmas into a list of 'Calc.Decl' and sort them in dependency order
-combineDefsAndLemmas :: [(Def, Maybe ([Calc.ClassConstraint], Calc.RefType), Bool)] -> [Calc.Decl]
+combineDefsAndLemmas :: [(Def, Maybe Calc.TypeScheme, Bool)] -> [Calc.Decl]
 combineDefsAndLemmas = map parseDef
 
 -- | compute the file path of the module with given name
@@ -124,24 +131,21 @@ getImportFiles examplesFolder potentialImports =
   map (getImportFile examplesFolder) <$> filterImports examplesFolder potentialImports
 
 isLemma :: Calc.RefType -> Bool
-isLemma = (== "()") . typeName . snd3 . thd3 . Calc.arrs
+isLemma = (== "()") . typeName . snd3 . snd . Calc.arrs
   where
     typeName :: Calc.BaseType -> String
     typeName (Calc.Builtin c) = show c
     typeName (Calc.TC n _) = n
     typeName (Calc.TyVar α) = α
 
-parseDef :: (Def, Maybe ([Calc.ClassConstraint], Calc.RefType), Bool) -> Calc.Decl
-parseDef (Def dname args body _, Just (context, sig), b) =
-  Calc.Definition dname (map renameClass context) fullTp bodyRenamed b
+parseDef :: (Def, Maybe Calc.TypeScheme, Bool) -> Calc.Decl
+parseDef (Def dname args body _, Just sig, b) =
+  Calc.Definition dname fullTp bodyRenamed b
   where
-    (originalTyArgs, _, _) = Calc.arrs sig
+    (originalTyArgs, Calc.QualifiedType _ originalTp) = Calc.splitScheme sig
     usedNames = Set.unions [fromList (map fst args), Calc.freeVars body, Calc.freeVars sig, localLetNames body]
     boundNames = Calc.boundVars body `Set.union` Calc.boundVars sig
-    sigBinders = parameterNames sig
-    parameterNames (Calc.FAType _ tp) = Nothing : parameterNames tp
-    parameterNames (Calc.ArrType name _ tp) = Just name : parameterNames tp
-    parameterNames Calc.RefType {} = []
+    sigBinders = map (const Nothing) originalTyArgs ++ map (Just . fst) (fst (Calc.arrs originalTp))
     (_, argNames) = mapAccumL chooseName usedNames (zip args sigBinders)
     chooseName used ((coreName, generated), Just specName)
       | generated, hasSpecName specName, specName /= coreName =
@@ -151,14 +155,12 @@ parseDef (Def dname args body _, Just (context, sig), b) =
     hasSpecName name =
       name `notElem` ["", "_", removeIllegalCharacters (F.symbolString F.dummySymbol)]
         && not (maybe False (all isDigit . removePrefix "x") (stripPrefix "lq_tmp" name))
-    sigRenamed = Calc.renameParams argNames sig
+    (sigTyArgs, Calc.QualifiedType context sigRenamed) =
+      Calc.splitScheme (Calc.renameSchemeParams argNames sig)
     bodyRenamed = Calc.substs [(Calc.Rename new, old) | ((old, _), new) <- zip args argNames, old /= new] body
-    renames = zip (map Calc.Rename sigTyArgs) originalTyArgs
-    renameClass (Calc.ClassConstraint cls types) =
-      Calc.ClassConstraint cls (map (Calc.substs renames) types)
-    (sigTyArgs, sigArgs, sRes) = signatureToArgsRet sigRenamed
+    (sigArgs, sRes) = signatureToArgsRet sigRenamed
     termArgs = [name | (name, Just _) <- zip argNames sigBinders]
-    fullTp = Calc.mkArrows (sigTyArgs, zip termArgs sigArgs, retTp)
+    fullTp = Calc.mkScheme sigTyArgs (Calc.QualifiedType context (Calc.mkArrows (zip termArgs sigArgs) retTp))
     retTp =
       if isLemma sigRenamed
         then case sRes of
@@ -179,11 +181,10 @@ localLetNames (Calc.Case _ branches _) =
 localLetNames (Calc.QMark def body _) = localLetNames def `Set.union` localLetNames body
 
 -- | replace the names of variables v in refinement types {v:A|p} of arguments x by x
--- TODO: extend with type variables
-signatureToArgsRet :: Calc.RefType -> ([Id], [Calc.RefType], Calc.RefType)
-signatureToArgsRet sig = (αs, args, ret)
+signatureToArgsRet :: Calc.RefType -> ([Calc.RefType], Calc.RefType)
+signatureToArgsRet sig = (args, ret)
   where
-    (αs, sigArgs, (v0, sResTp, sResReft)) = Calc.arrs sig
+    (sigArgs, (v0, sResTp, sResReft)) = Calc.arrs sig
     names = map fst sigArgs
     v = freshVar v0 (fromList names)
     ret = Calc.RefType v sResTp $ Calc.subst (Calc.Rename v) v0 sResReft
@@ -192,12 +193,9 @@ signatureToArgsRet sig = (αs, args, ret)
       where
         m = if n /= "" then n else x
     renameArg (_, arr@Calc.ArrType {}) = arr
-    renameArg (_, arr@Calc.FAType {}) = arr
 
 -- > defaultBind({x:A | r})  = (x, {x:A | r})
 -- > defaultBind(x:Tx -> Y) = (x, (x: Tx -> Y))
--- > defaultBind(forall α, tp) = (α, (forall α, tp))
 defaultBind :: Calc.RefType -> (Id, Calc.RefType)
 defaultBind r@(Calc.RefType nm _ _) = (nm, r)
 defaultBind a@(Calc.ArrType nm _ _) = (nm, a)
-defaultBind fa@(Calc.FAType nm _) = {- trace ("defaultBind" ++ show fa) -} (nm, fa)

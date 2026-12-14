@@ -88,9 +88,11 @@ extractCalculus sinfo = do
           inferred <- lift $ SLH.inferPredicateContext moduleId globalVars body
           (,) (nub (declared ++ inferred)) <$> annotate body
         annotateData pd = do
-          contexts <- lift $ forM (pdCtors pd) $ \(v, sig) ->
-            (,) v <$> SLH.inferPredicateContext moduleId globalVars (F.val sig)
-          ctors <- traverse (traverse (traverse annotate)) (pdCtors pd)
+          (ctors, contexts) <- fmap unzip $ forM (pdCtors pd) $ \(v, sig) -> do
+            let (declared, body) = SLH.splitFunctionContext moduleId (F.val sig)
+            inferred <- lift $ SLH.inferPredicateContext moduleId globalVars body
+            ctor <- traverse (const (annotate body)) sig
+            pure ((v, ctor), (v, nub (declared ++ inferred)))
           pure pd { pdCtors = ctors, pdCtorContexts = contexts }
         AI annotations = s_infTypes sinfo
         adts = Specs.gsADTs (Specs.gsName targetSpec)
@@ -240,24 +242,23 @@ mkImportDecl predicateTypes moduleId pdata specs modName = Calc.Import modName (
     dataDs = parsePData predicateTypes moduleId pdata
     defDs = map mkDefStub specs
     mkDefStub (v, sig) =
-      let (context, tp) = translateFunctionSig predicateTypes moduleId sig
-       in Calc.Definition
-            (stripLegalName moduleId (show (varName v)))
-            context
-            tp
-            (Calc.Reft (Calc.Var (Calc.TermVar "imported" Nothing Calc.Global)))
-            False
+      Calc.Definition
+        (stripLegalName moduleId (show (varName v)))
+        (translateFunctionSig predicateTypes moduleId sig)
+        (Calc.Reft (Calc.Var (Calc.TermVar "imported" Nothing Calc.Global)))
+        False
 
 translateFunctionSig
   :: SLH.PredicateTypes -> Id -> ([Calc.ClassConstraint], SpecType)
-  -> ([Calc.ClassConstraint], Calc.RefType)
-translateFunctionSig predicateTypes moduleId (context, sig) = (filter inScope context, tp)
+  -> Calc.TypeScheme
+translateFunctionSig predicateTypes moduleId (context, sig) =
+  Calc.mkScheme params (Calc.QualifiedType (filter inScope constraints) tp)
   where
-    tp = SLH.transSig predicateTypes moduleId Nothing sig
-    (params, _, _) = Calc.arrs tp
-    inScope (Calc.ClassConstraint _ args) = Calc.freeVars args `S.isSubsetOf` S.fromList params
+    (params, Calc.QualifiedType constraints tp) =
+      Calc.splitScheme (SLH.transSig predicateTypes moduleId Nothing context sig)
+    inScope constraint = Calc.freeVars constraint `S.isSubsetOf` S.fromList params
 
-pairLHDefsWithSigs :: Id -> [CLH.Def] -> M.Map Id ([Calc.ClassConstraint], Calc.RefType) -> [Var] -> [(CLH.Def, Maybe ([Calc.ClassConstraint], Calc.RefType), Bool)]
+pairLHDefsWithSigs :: Id -> [CLH.Def] -> M.Map Id Calc.TypeScheme -> [Var] -> [(CLH.Def, Maybe Calc.TypeScheme, Bool)]
 pairLHDefsWithSigs modId defs specMap reflectedDecls = map single defs
   where
     reflectedNames :: S.Set Id
