@@ -24,9 +24,11 @@ import GHC.Core.Predicate (isClassPred)
 import GHC.Core.Type (splitTyConApp_maybe)
 import GHC.Types.Literal
 import GHC.Types.Name (getSrcSpan, isSystemName)
+import GHC.Types.SrcLoc (noSrcSpan)
 import GHC.Types.Var (Var, varName, varType)
 import GHC.Utils.Outputable (ppr, showSDocUnsafe)
 import           Language.Haskell.Liquid.GHC.Misc (isDataConId)
+import           Language.Haskell.Liquid.Types.Errors (TError (ErrOther), uError)
 import           Language.Haskell.Liquid.Types.RType (SpecType)
 import           Language.Haskell.Liquid.Types.RefType (ofType)
 import           Language.Haskell.Liquid.Types.Types (AnnInfo (..))
@@ -114,22 +116,21 @@ transBind predicateTypes modId annotations typeApps binds = case binds of
 
 -- | Classification of application head symbols.
 data HeadSymbol
-  = HNot
-  | HLambda
+  = HLambda
   | HEqChain Calc.ProofOp
   | HCast
   | HQmark
   | HPatError
   | HConst Calc.Reft
   | HUnbox
-  | HBinOp Calc.Bop
+  | HOperator Calc.Constant
   | HGeneric Id
   | HDC Id
   deriving (Show)
 
 -- | Classify an application head name into a 'HeadSymbol'.
 classifyHead :: Id -> HeadSymbol
-classifyHead "not" = HNot
+classifyHead "not" = HOperator Calc.BooleanNot
 classifyHead "lambda" = HLambda
 classifyHead "===" = HEqChain Calc.PEq
 classifyHead "=<=" = HEqChain Calc.PLeq
@@ -138,9 +139,9 @@ classifyHead "***" = HCast
 classifyHead "?" = HQmark
 classifyHead "patError" = HPatError
 classifyHead n
-  | M.member n SLH.builtinDCs = HConst (transName n)
+  | Just tm <- M.lookup n SLH.builtinDCs = HConst tm
   | n `elem` ["I#", "I"] = HUnbox
-  | Just op <- M.lookup n SLH.bops = HBinOp op
+  | Just op <- M.lookup n SLH.bops = HOperator (Calc.BinaryOperator op)
   | otherwise = HGeneric n
 
 -- | The head of a flattened Core application.
@@ -170,10 +171,11 @@ flattenCoreApp modId infTypes f e =
           _ -> second ReftHead . extractLets $ trans modId infTypes f hd
    in (letBinderHd . letBindersArgs, (appHd, sArgs))
   where
-    -- Calls to definitions and constructors use their implicit class context.
-    -- Primitive operators and proof combinators still recognize Core evidence.
+    -- Calls use their implicit class context. Keep the type argument of an
+    -- overloaded operator while dropping its dictionary.
     termArgs (VarHead (HGeneric _)) = filter (not . isClassEvidence)
     termArgs (VarHead (HDC _)) = filter (not . isClassEvidence)
+    termArgs (VarHead (HOperator _)) = filter (not . isClassEvidence)
     termArgs (ReftHead _) = filter (not . isClassEvidence)
     termArgs _ = id
     -- Flattens an application
@@ -208,8 +210,18 @@ transFlattenedApp :: AppHead -> [CalcArg] -> Calc.Expr
 transFlattenedApp (ReftHead h) args = Calc.Reft $ mkApp h args
 transFlattenedApp (VarHead (HDC n)) args = Calc.Reft $ mkApp (Calc.DC n) args
 transFlattenedApp (VarHead (HGeneric n)) args = Calc.Reft $ mkApp (Calc.mkVar n) args
-transFlattenedApp (VarHead HNot) [ReftArg tm] = Calc.Reft $ Calc.Neg tm
-transFlattenedApp (VarHead (HBinOp op)) (_ : _ : ReftArg a : ReftArg b : _) = Calc.Reft $ Calc.Bop op a b
+transFlattenedApp (VarHead (HOperator constant)) args =
+  let headTerm = Calc.Const constant
+   in Calc.Reft $ case constant of
+        Calc.BinaryOperator op | Calc.bopHasTypeArgs op -> case args of
+          TypeArg _ : _ -> mkApp headTerm args
+          [] -> headTerm
+          _ -> uError $ ErrOther noSrcSpan $
+            text ("RefCore: missing type argument for " ++ prettyShow (mkApp headTerm args))
+        _ -> mkApp headTerm (dropWhile isTypeArgument args)
+  where
+    isTypeArgument (TypeArg _) = True
+    isTypeArgument (ReftArg _) = False
 transFlattenedApp (VarHead (HConst tm)) _ = Calc.Reft tm
 transFlattenedApp (VarHead HUnbox) [ReftArg singleArg] = Calc.Reft singleArg
 transFlattenedApp (VarHead HPatError) _ = Calc.Reft undefinedReft
@@ -218,13 +230,11 @@ transFlattenedApp (VarHead HCast) [TypeArg _, ReftArg tm, ReftArg (Calc.DC "QED"
   Calc.QMark (Calc.Reft Calc.unitTm) (Calc.Reft tm) Calc.unitTm
 transFlattenedApp (VarHead HQmark) (_ : _ : ReftArg firstArg : ReftArg secondArg : _) =
   Calc.QMark (Calc.Reft firstArg) (Calc.Reft secondArg) Calc.ttTm
-transFlattenedApp (VarHead HNot) args = Calc.Reft $ unexpected "not" args
 transFlattenedApp (VarHead HLambda) args = Calc.Reft $ unexpected "lambda" args
 transFlattenedApp (VarHead (HEqChain pop)) args = Calc.Reft $ unexpected (prettyShow pop) args
 transFlattenedApp (VarHead HCast) args = Calc.Reft $ unexpected "***" args
 transFlattenedApp (VarHead HQmark) args = Calc.Reft $ unexpected "?" args
 transFlattenedApp (VarHead HUnbox) args = Calc.Reft $ unexpected "unbox" args
-transFlattenedApp (VarHead (HBinOp _)) args = Calc.Reft $ unexpected "binop" args
 
 unexpected :: Id -> [CalcArg] -> a
 unexpected n as = error $ "transFlattenedApp: unexpected args for " ++ n ++ ": " ++ prettyShow as
@@ -235,7 +245,10 @@ mkApp hd args = foldl (\acc arg -> case arg of ReftArg r -> Calc.App acc r; Type
 
 transName :: Id -> Calc.Reft
 transName "?" = error "Impossible: '?'"
-transName n = M.findWithDefault (Calc.mkVar n) n SLH.builtinDCs
+transName n = case classifyHead n of
+  HConst tm -> tm
+  HOperator constant -> Calc.Const constant
+  _ -> Calc.mkVar n
 
 toStr :: (Data a) => a -> String
 toStr = showConstr . toConstr
@@ -309,10 +322,10 @@ transLet modId infTypes f bind body =
 
 -- | Trivial translation of literals
 transLit :: Literal -> Calc.Reft
-transLit (LitNumber _ n) = Calc.IntLit n
-transLit (LitString s) = Calc.StringLit $ show s
-transLit (LitFloat x) = Calc.FloatLit $ fromRational x
-transLit (LitDouble x) = Calc.FloatLit $ fromRational x
+transLit (LitNumber _ n) = Calc.Const (Calc.IntegerConstant n)
+transLit (LitString s) = Calc.Const (Calc.StringConstant (show s))
+transLit (LitFloat x) = Calc.Const (Calc.FloatingConstant (fromRational x))
+transLit (LitDouble x) = Calc.Const (Calc.FloatingConstant (fromRational x))
 transLit other = error $ "Unsupported literal " ++ toStr other
 
 -- | Fall back to non-mutually recursive binds

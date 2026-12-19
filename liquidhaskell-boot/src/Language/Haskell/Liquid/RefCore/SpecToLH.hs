@@ -1,4 +1,5 @@
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE TemplateHaskellQuotes #-}
 {-# OPTIONS_GHC -Wall #-}
 
 module Language.Haskell.Liquid.RefCore.SpecToLH
@@ -21,14 +22,18 @@ import Data.List (isInfixOf, nub, stripPrefix)
 import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe)
 import Text.Read (readMaybe)
+import qualified Text.PrettyPrint.HughesPJ as PP
 import Language.Fixpoint.Types (PPrint)
 import qualified Language.Fixpoint.Types as F
+import qualified Language.Fixpoint.Types.Visitor as FV
 import qualified Language.Haskell.Liquid.RefCore.Calculus as Calc
 import Language.Haskell.Liquid.RefCore.Misc
 import Language.Haskell.Liquid.RefCore.Names (Id, ffTmName, ttTmName, vvName)
+import Language.Haskell.Liquid.Types.Errors (TError (ErrOther), uError)
 import Language.Haskell.Liquid.Types.RType (PVarBV (PV), RTVar (RTVar), RTyCon (RTyCon), RTyVar (RTV), RTypeBV (..), SpecType, isClassType, makeRTVar, UReft, UReftBV (MkUReft))
 import Language.Haskell.Liquid.Bare.Elaborate (fixExprToHsExpr, fixExprToHsExprWith, specTypeToLHsType)
 import qualified Language.Haskell.Liquid.GHC.Misc as GM
+import qualified Liquid.GHC.API as Ghc (thRdrNameGuesses)
 import Language.Haskell.Liquid.Types.RefType (ofType, toType)
 import Language.Haskell.Liquid.Types.RTypeOp (rFun)
 import qualified GHC.Builtin.Types as Ghc
@@ -218,7 +223,7 @@ internal modId = go
 -- > transExpr(if e1 then e2 else e3) = (e1 && e2) || (not e1 && e3)
 -- > transExpr(or [e1,…,en])= ||_{ei} trans(ei)
 transExp :: PredicateTypes -> Id -> Id -> F.Expr -> Reader InternalCont Calc.Reft
-transExp predicateTypes modId binder = transExpr
+transExp predicateTypes modId binder inputPredicate = transExpr inputPredicate
   where
     -- Construct a Var or DC depending on whether the name looks like
     -- a Haskell data constructor (starts with uppercase) and is not
@@ -232,37 +237,60 @@ transExp predicateTypes modId binder = transExpr
     transExpr :: F.Expr -> Reader InternalCont Calc.Reft
     transExpr term = ifM (internal modId term) (pure Calc.ttTm) (go term)
     go :: F.Expr -> Reader InternalCont Calc.Reft
+    go term
+      | Just (op, lhs, rhs) <- binaryOperator term = transOperator term op [] lhs rhs
     go F.PTrue = pure Calc.ttTm
     go F.PFalse = pure Calc.ffTm
-    go (F.PAtom brel e1 e2) =
-      Calc.Bop (transBrel brel) <$> transExpr e1 <*> transExpr e2
     go term | isAdmitAppliedTo "Admit" term = pure Calc.ttTm
     go (F.EApp f arg) = Calc.App <$> go f <*> transExpr arg
-    go (F.ETApp f (F.FVar key))
-      | Just types <- IM.lookup key predicateTypes =
-          (\headTerm -> foldl Calc.TyApp headTerm (map translateType types)) <$> go f
+    go (F.ETApp f (F.FVar key)) =
+      case IM.lookup key predicateTypes of
+        Just (Right types@(_ : _))
+          | Just (op, lhs, rhs) <- binaryOperator f -> transOperator f op (map translateType types) lhs rhs
+          | otherwise -> (\headTerm -> foldl Calc.TyApp headTerm (map translateType types)) <$> go f
+        Just (Left reason) -> missingTypeArgument f reason
+        _ -> missingTypeArgument f "the extractor has no type metadata for this occurrence"
     go (F.EVar sym) = pure $ mkVarOrDC (transVarName modId sym)
     go (F.PAnd es) = Calc.mkAnd <$> (mapM transExpr =<< filterM (fmap not . internalConstrRef modId) es)
     go (F.POr es) = foldOrs <$> mapM transExpr es
-    go (F.PIff ante concl) = Calc.Bop Calc.Iff <$> transExpr ante <*> transExpr concl
-    go (F.PImp ante concl) = Calc.Bop Calc.Impl <$> transExpr ante <*> transExpr concl
-    go (F.ECon (F.I i)) = pure $ Calc.IntLit i
-    go (F.ECon (F.R d)) = pure $ Calc.FloatLit d
-    go (F.ECon (F.L str _)) = pure . Calc.StringLit $ show str
+    go (F.PIff ante concl) = binaryApplication Calc.Iff [] <$> transExpr ante <*> transExpr concl
+    go (F.PImp ante concl) = binaryApplication Calc.Impl [] <$> transExpr ante <*> transExpr concl
+    go (F.ECon (F.I i)) = pure $ Calc.Const (Calc.IntegerConstant i)
+    go (F.ECon (F.R d)) = pure $ Calc.Const (Calc.FloatingConstant d)
+    go (F.ECon (F.L str _)) = pure $ Calc.Const (Calc.StringConstant (show str))
     go (F.PNot form)
       | isAdmitAppliedTo "QED" form = pure Calc.ttTm
-      | otherwise = Calc.Neg <$> transExpr form
-    go (F.EBin F.Mod e1 e2) = Calc.Bop Calc.Mod <$> transExpr e1 <*> transExpr e2
-    go (F.EBin f e1 e2)
-      | Just bop <- M.lookup (F.showpp f) bops =
-          Calc.Bop bop <$> transExpr e1 <*> transExpr e2
+      | otherwise = Calc.App (Calc.Const Calc.BooleanNot) <$> transExpr form
     go (F.EIte cond thenE elseE) = do
       cTm <- transExpr cond
       tTm <- transExpr thenE
       eTm <- transExpr elseE
-      pure $ Calc.Bop Calc.Or (Calc.mkAnd [cTm, tTm]) (Calc.mkAnd [Calc.Neg cTm, eTm])
+      pure $ binaryApplication Calc.Or [] (Calc.mkAnd [cTm, tTm])
+        (Calc.mkAnd [Calc.App (Calc.Const Calc.BooleanNot) cTm, eTm])
     go (F.ESym sym) = unsupported $ "Uninterpreted symbol encountered: " ++ show sym
     go term = unsupported $ "Undefined expr translation: \n" ++ F.showpp term
+
+    binaryOperator (F.PAtom rel lhs rhs) = Just (transBrel rel, lhs, rhs)
+    binaryOperator (F.EBin F.Mod lhs rhs) = Just (Calc.Mod, lhs, rhs)
+    binaryOperator (F.EBin op lhs rhs) = (\bop -> (bop, lhs, rhs)) <$> M.lookup (F.showpp op) bops
+    binaryOperator _ = Nothing
+
+    transOperator term op args lhs rhs
+      | Calc.bopHasTypeArgs op && null args =
+          missingTypeArgument term "the extractor has no type metadata for this operator"
+      | otherwise = binaryApplication op args <$> transExpr lhs <*> transExpr rhs
+
+    binaryApplication op args lhs rhs =
+      Calc.mkApplications (Calc.Const (Calc.BinaryOperator op)) args [lhs, rhs]
+
+    missingTypeArgument term reason = uError $ ErrOther Ghc.noSrcSpan $
+      PP.text ("RefCore: missing type argument for " ++ showSource term
+        ++ " in a refinement in " ++ modId ++ ": " ++ reason)
+        PP.$+$ PP.nest 2 (PP.text ("Predicate: " ++ showSource inputPredicate))
+      where
+        showSource = F.showpp . FV.trans removeAnnotation
+        removeAnnotation (F.ETApp expr (F.FVar key)) | IM.member key predicateTypes = expr
+        removeAnnotation expr = expr
 
     -- Inferred refinements can include constant facts from ProofCombinators.
     -- Match qualified symbols so user-defined names are left alone.
@@ -275,7 +303,7 @@ transExp predicateTypes modId binder = transExpr
 
     translateType = transType IM.empty modId (ConstrArgsCtx Nothing []) . ofType
     foldOrs [] = Calc.ttTm -- TODO: [LP] An empty disjunction should be false no?
-    foldOrs rs = foldl1 (Calc.Bop Calc.Or) rs
+    foldOrs rs = foldl1 (binaryApplication Calc.Or []) rs
 
 -- | Translation of an arrow type
 --
@@ -308,12 +336,12 @@ transSig predicateTypes modId name context = go (transFun predicateTypes modId n
 
 -- | ETApp nodes in the exporter's copies of the specs refer to this table.
 -- Fixpoint's sort field is used only as a key. The payload is the GHC type.
-type PredicateTypes = IM.IntMap [Ghc.Type]
+type PredicateTypes = IM.IntMap (Either String [Ghc.Type])
 
 -- | Ask GHC for the type arguments of polymorphic occurrences in exported
 -- predicates. The translation adds them to the original predicate with True
--- refinements, for example @length {α} xs@ in EqList. A predicate that
--- cannot be encoded or typechecked as a Haskell query keeps its original form.
+-- refinements, for example @length {α} xs@ in EqList. Record failed queries
+-- too, so exported occurrences can report missing type arguments.
 annotatePredicateTypes
   :: M.Map F.Symbol Ghc.Var -> M.Map F.Symbol Ghc.Type -> SpecType -> StateT PredicateTypes TcM SpecType
 annotatePredicateTypes globals localTypes = traversePredicates annotate
@@ -327,34 +355,44 @@ annotatePredicateTypes globals localTypes = traversePredicates annotate
     annotatePredicate tyVars scope (F.PAnd clauses) =
       F.PAnd <$> traverse (annotatePredicate tyVars scope) clauses
     annotatePredicate tyVars scope predicate =
-      case runStateT (walkPredicate TypeArgumentQuery (const (lift Nothing)) (tag candidate) predicate) IM.empty of
+      case runStateT (walkPredicate TypeArgumentQuery (const (lift Nothing)) queryVar queryOp predicate) IM.empty of
         Just (query, sites) | not (IM.null sites) -> do
           let usedScope = M.filterWithKey (\x _ -> x `HS.member` free) bindings
               variable resolve sym
                 | Just key <- stripPrefix sitePrefix (F.symbolString sym) >>= readMaybe =
                     case IM.lookup key sites of
-                      Just original -> Ghc.L (Ghc.noAnnSrcSpan (siteSpan key)) (Ghc.unLoc (resolve original))
+                      Just site -> Ghc.L (Ghc.noAnnSrcSpan (siteSpan key)) (Ghc.unLoc (resolveSite resolve site))
                       Nothing -> resolve sym
                 | otherwise = resolve sym
               typedQuery = predicateQuery id globals (nub (tyVars ++ freeTypeVars usedScope)) usedScope variable query
-          inferred <- lift $ tryTcDiscardingErrs (pure IM.empty) $
+          inferred <- lift $ tryTcDiscardingErrs (pure Nothing) $
             discardConstraints $ discardWarnings $ GM.withWiredIn $
-              collectTypeApps <$> GM.typecheckPredicateQuery typedQuery
-          let record x
-                | candidate x = do
-                    i <- get
-                    put (i + 1)
-                    case IM.lookup i inferred of
-                      Just args@(_ : _) -> do
-                        key <- lift (IM.size <$> get)
-                        lift $ modify' (IM.insert key args)
-                        pure $ F.ETApp (F.EVar x) (F.FVar key)
-                      _ -> pure (F.EVar x)
-                | otherwise = pure (F.EVar x)
-          (predicate', _) <- runStateT (walkPredicate ExportPredicate pure record predicate) 1
-          pure predicate'
+              Just . collectTypeApps <$> GM.typecheckPredicateQuery typedQuery
+          case inferred of
+            Nothing -> exportWith (const (Left "GHC could not typecheck the predicate as Haskell"))
+            Just typeApps -> exportWith $ \i ->
+              case IM.lookup i typeApps of
+                Just args@(_ : _) -> Right args
+                _ -> Left "GHC returned no type application for this occurrence"
+        Nothing -> exportWith (const (Left "the predicate could not be encoded as a Haskell query"))
         _ -> pure predicate
       where
+        exportWith :: (Int -> Either String [Ghc.Type]) -> StateT PredicateTypes TcM F.Expr
+        exportWith typeArgsAt = do
+          let record expr = do
+                i <- get
+                put (i + 1)
+                key <- lift (IM.size <$> get)
+                lift $ modify' (IM.insert key (typeArgsAt i))
+                pure $ F.ETApp expr (F.FVar key)
+              exportVar x
+                | candidate x = record (F.EVar x)
+                | otherwise = pure (F.EVar x)
+              exportOp op lhs rhs
+                | operatorHasTypeArgs op = record (keepOperator op lhs rhs)
+                | otherwise = pure (keepOperator op lhs rhs)
+          (predicate', _) <- runStateT (walkPredicate ExportPredicate pure exportVar exportOp predicate) 1
+          pure predicate'
         free = F.syms predicate
         bindings = scope `M.union` M.fromList
           [(x, ofType ty) | x <- HS.toList free, Just ty <- [M.lookup x localTypes]]
@@ -362,16 +400,31 @@ annotatePredicateTypes globals localTypes = traversePredicates annotate
           case M.lookup x bindings of
             Just ty -> Just (toType False ty)
             Nothing -> Ghc.varType <$> M.lookup x globals
+        queryVar x
+          | candidate x = tag (VariableSite x)
+          | otherwise = pure (F.EVar x)
+        queryOp op lhs rhs
+          | operatorHasTypeArgs op = do
+              headTerm <- tag (OperatorSite op)
+              pure $ F.EApp (F.EApp headTerm lhs) rhs
+          | otherwise = pure (keepOperator op lhs rhs)
 
     freeTypeVars = concatMap (filter Ghc.isTyVar . Ghc.nonDetEltsUniqSet . Ghc.tyCoVarsOfType . toType False)
 
-    tag candidate x
-      | candidate x = do
-          sites <- get
-          let i = IM.size sites + 1
-          put (IM.insert i x sites)
-          pure $ F.EVar (F.symbol (sitePrefix ++ show i))
-      | otherwise = pure (F.EVar x)
+    tag site = do
+      sites <- get
+      let i = IM.size sites + 1
+      put (IM.insert i site sites)
+      pure $ F.EVar (F.symbol (sitePrefix ++ show i))
+
+    resolveSite resolve (VariableSite symbol) = resolve symbol
+    -- Probe only the type application. These functions have the same erased
+    -- argument and result types as the operators, with no class constraints.
+    resolveSite resolve (OperatorSite (Right _)) = resolve (F.symbol "==")
+    resolveSite _ (OperatorSite (Left _)) =
+      case Ghc.thRdrNameGuesses False 'asTypeOf of
+        [name] -> Ghc.nlHsVar name
+        _ -> error "RefCore: could not resolve Prelude.asTypeOf"
 
     sitePrefix = "$lavaPredicateOccurrence"
 
@@ -406,7 +459,8 @@ inferPredicateContext modId globals ty = nub <$> execWriterT (traversePredicates
       pure reft
     inferClause tyVars scope clause
       | not (null tyVars)
-      , Just query <- walkPredicate ClassContextQuery (const Nothing) (Just . F.EVar) clause
+      , Just query <- walkPredicate ClassContextQuery (const Nothing) (Just . F.EVar)
+          (\op lhs rhs -> Just (keepOperator op lhs rhs)) clause
       , let usedScope = M.filterWithKey (\sym _ -> sym `HS.member` F.syms clause) scope
       , any (not . Ghc.isEmptyVarSet . Ghc.tyCoVarsOfType . toType False) usedScope = do
           let expr = predicateQuery openContext globals tyVars usedScope id query
@@ -485,11 +539,25 @@ predicateQuery qualify globals tyVars scope locate predicate =
 data PredicateWalk = ExportPredicate | TypeArgumentQuery | ClassContextQuery
   deriving (Eq)
 
--- | Walk the expression forms supported by the predicate exporter. Use
--- LiquidHaskell's logical equality for type arguments and Haskell's class
--- methods when inferring the class context.
-walkPredicate :: Applicative m => PredicateWalk -> (F.Expr -> m F.Expr) -> (F.Symbol -> m F.Expr) -> F.Expr -> m F.Expr
-walkPredicate mode unsupportedExpr visit = go
+type PredicateOperator = Either F.Bop F.Brel
+
+data PredicateSite = VariableSite F.Symbol | OperatorSite PredicateOperator
+
+keepOperator :: PredicateOperator -> F.Expr -> F.Expr -> F.Expr
+keepOperator = either F.EBin F.PAtom
+
+operatorHasTypeArgs :: PredicateOperator -> Bool
+operatorHasTypeArgs (Left op)
+  | Just bop <- M.lookup (F.showpp op) bops = Calc.bopHasTypeArgs bop
+  | otherwise = False
+operatorHasTypeArgs (Right op) = op `elem` [F.Eq, F.Ne, F.Lt, F.Le, F.Gt, F.Ge]
+
+-- | Walk operator sites and variable sites in the same order in the query
+-- and the exported predicate, so their type arguments can be matched up.
+walkPredicate :: Monad m
+  => PredicateWalk -> (F.Expr -> m F.Expr) -> (F.Symbol -> m F.Expr)
+  -> (PredicateOperator -> F.Expr -> F.Expr -> m F.Expr) -> F.Expr -> m F.Expr
+walkPredicate mode unsupportedExpr visit visitOp = go
   where
     go (F.EVar x) = visit x
     go (F.EApp f x) = F.EApp <$> go f <*> go x
@@ -497,15 +565,12 @@ walkPredicate mode unsupportedExpr visit = go
     go (F.EBin op x y)
       -- RDiv uses the qualified Haskell (/) in the predicate encoder.
       | mode == ClassContextQuery, op == F.Div = F.EBin F.RDiv <$> go x <*> go y
-      | mode == ClassContextQuery, op == F.Mod = F.EBin op <$> go x <*> go y
-      | mode == ExportPredicate || op `elem` [F.Plus, F.Minus, F.Times, F.Div, F.RTimes, F.RDiv] =
-          F.EBin op <$> go x <*> go y
+      | mode == ExportPredicate || op `elem` [F.Plus, F.Minus, F.Times, F.Div, F.Mod, F.RTimes, F.RDiv] =
+          applyOp (Left op) x y
     go (F.EIte c x y) = F.EIte <$> go c <*> go x <*> go y
     go (F.PAtom op x y)
-      | mode == TypeArgumentQuery, op == F.Eq = equality <$> go x <*> go y
-      | mode == TypeArgumentQuery, op == F.Ne = F.PNot <$> (equality <$> go x <*> go y)
       | mode == ExportPredicate || op `elem` [F.Eq, F.Ne, F.Gt, F.Ge, F.Lt, F.Le] =
-          F.PAtom op <$> go x <*> go y
+          applyOp (Right op) x y
     go (F.PAnd xs) = F.PAnd <$> traverse go xs
     go (F.POr xs) = F.POr <$> traverse go xs
     go (F.PImp x y) = F.PImp <$> go x <*> go y
@@ -516,7 +581,10 @@ walkPredicate mode unsupportedExpr visit = go
     go e@(F.ECon (F.I _)) = pure e
     go e@(F.ECon (F.R _)) = pure e
     go e = unsupportedExpr e
-    equality x y = F.EApp (F.EApp (F.EVar (F.symbol "==")) x) y
+    applyOp op x y = do
+      lhs <- go x
+      rhs <- go y
+      visitOp op lhs rhs
 
 siteSpan :: Int -> Ghc.SrcSpan
 siteSpan i = Ghc.RealSrcSpan (Ghc.mkRealSrcSpan start end) Strict.Nothing
@@ -574,6 +642,7 @@ bops =
       ("*", Calc.Times),
       ("/", Calc.Div),
       ("%", Calc.Mod),
+      ("mod", Calc.Mod),
       ("==", Calc.Eq),
       ("/=", Calc.Neq),
       (">=", Calc.Geq),

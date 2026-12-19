@@ -4,6 +4,8 @@
 {-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE OrPatterns #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE PatternSynonyms #-}
+{-# LANGUAGE ViewPatterns #-}
 
 -- | Grammar, pretty printing and substitution for RefCore
 module Language.Haskell.Liquid.RefCore.Calculus
@@ -16,12 +18,14 @@ module Language.Haskell.Liquid.RefCore.Calculus
     Decl (..),
     ClassConstraint (..),
     Expr (..),
-    Reft (..),
+    Reft (.., StringLit, IntLit, FloatLit, Neg, Bop, BopWithTypes),
+    Constant (..),
     TermVar (..),
     ProjKind (..),
     Localization (..),
     DesState (..),
     Bop (..),
+    bopHasTypeArgs,
     ProofOp (..),
 
     -- * Builtin type and data constructors
@@ -165,31 +169,63 @@ data Expr
 --
 -- > var ::= x/(A,loc)
 -- > r ::= var
--- >     | lit ∈ B
+-- >     | constant
 -- >     | C
 -- >     | r r
 -- >     | r [R]
--- >     | ¬r
--- >     | r `op` r
 -- >     | r `pop` r
 -- >     | inj(v, R)
 -- >     | proj(r)
 -- >     | sub(r, R, R)
 data Reft
   = Var TermVar
-  | StringLit String
-  | IntLit Integer
-  | FloatLit Double
+  | Const Constant
   | DC Id
   | App Reft Reft
   | TyApp Reft RefType
-  | Neg Reft
-  | Bop Bop Reft Reft
   | Pop ProofOp Reft Reft
   | Sub Reft RefType RefType
   | Inj TermVar RefType
   | Proj ProjKind Reft
   deriving (Data, Eq, Show, Generic, Binary)
+
+-- | Primitive values and operations. Operators use the same application
+-- nodes as other terms.
+data Constant
+  = StringConstant String
+  | IntegerConstant Integer
+  | FloatingConstant Double
+  | BooleanNot
+  | BinaryOperator Bop
+  deriving (Data, Eq, Show, Generic, Binary)
+
+-- Compatibility patterns for Lava consumers of the previous grammar.
+pattern StringLit :: String -> Reft
+pattern StringLit value = Const (StringConstant value)
+
+pattern IntLit :: Integer -> Reft
+pattern IntLit value = Const (IntegerConstant value)
+
+pattern FloatLit :: Double -> Reft
+pattern FloatLit value = Const (FloatingConstant value)
+
+pattern Neg :: Reft -> Reft
+pattern Neg operand = App (Const BooleanNot) operand
+
+pattern Bop :: Bop -> Reft -> Reft -> Reft
+pattern Bop op lhs rhs <- BopWithTypes op _ lhs rhs
+  where Bop op lhs rhs = BopWithTypes op [] lhs rhs
+
+pattern BopWithTypes :: Bop -> [RefType] -> Reft -> Reft -> Reft
+pattern BopWithTypes op types lhs rhs <- App (App (binaryHead -> Just (op, types)) lhs) rhs
+  where BopWithTypes op types lhs rhs = mkApplications (Const (BinaryOperator op)) types [lhs, rhs]
+
+binaryHead :: Reft -> Maybe (Bop, [RefType])
+binaryHead = go []
+  where
+    go types (TyApp headTerm tp) = go (tp : types) headTerm
+    go types (Const (BinaryOperator op)) = Just (op, types)
+    go _ _ = Nothing
 
 -- | A term variable with its optional return base type and localization.
 data TermVar = TermVar Id (Maybe BaseType) Localization
@@ -231,6 +267,11 @@ data Bop
   | Impl
   | Iff
   deriving (Data, Eq, Generic, Binary)
+
+-- | Operators whose extracted applications carry type arguments.
+-- TODO: Generalize division and modulo beyond Integer.
+bopHasTypeArgs :: Bop -> Bool
+bopHasTypeArgs op = op `elem` [Plus, Minus, Times, Eq, Neq, Leq, Geq, Lt, Gt]
 
 -- | Binary proof operators
 --
@@ -386,20 +427,16 @@ instance HasVars Reft where
   freeVarsMap (Var (TermVar x tp loc)) = Map.singleton x (Just (tp, loc))
   freeVarsMap (App hd arg) = freeVarsMap [hd, arg]
   freeVarsMap (TyApp r tp) = freeVarsMap r `Map.union` freeVarsMap tp
-  freeVarsMap (Bop _ r1 r2) = freeVarsMap [r1, r2]
-  freeVarsMap (Neg r) = freeVarsMap r
-  freeVarsMap (StringLit _; IntLit _; FloatLit _; DC _) = Map.empty
+  freeVarsMap (Const _; DC _) = Map.empty
   freeVarsMap (Pop _ r1 r2) = freeVarsMap [r1, r2]
   freeVarsMap (Sub r from to) = freeVarsMap r `Map.union` freeVarsMap [from, to]
   freeVarsMap (Inj v tp) = freeVarsMap (Var v) `Map.union` freeVarsMap tp
   freeVarsMap (Proj _ r) = freeVarsMap r
 
   -- Empty on unelaborated refinements, but has the bound variables of the types in casts
-  boundVars (Var {}; StringLit _; IntLit _; FloatLit _; DC _) = Set.empty
+  boundVars (Var {}; Const _; DC _) = Set.empty
   boundVars (App hd arg) = boundVars [hd, arg]
   boundVars (TyApp r tp) = boundVars r `Set.union` boundVars tp
-  boundVars (Bop _ r1 r2) = boundVars [r1, r2]
-  boundVars (Neg r) = boundVars r
   boundVars (Pop _ r1 r2) = boundVars [r1, r2]
   boundVars (Sub r from to) = boundVars r `Set.union` boundVars [from, to]
   boundVars (Inj _ tp) = boundVars tp
@@ -407,11 +444,9 @@ instance HasVars Reft where
 
   subst (TermSub r') x (Var (TermVar y _ _)) | y == x = r'
   subst (Rename z) x (Var (TermVar y tp loc)) | y == x = Var (TermVar z tp loc)
-  subst _ _ r0@(Var {}; StringLit _; IntLit _; FloatLit _; DC _) = r0
+  subst _ _ r0@(Var {}; Const _; DC _) = r0
   subst r' x (App h arg) = App (subst r' x h) (subst r' x arg)
   subst r' x (TyApp r tp) = TyApp (subst r' x r) (subst r' x tp)
-  subst r' x (Bop bop r1 r2) = Bop bop (subst r' x r1) (subst r' x r2)
-  subst r' x (Neg r) = Neg $ subst r' x r
   subst r' x (Pop pop r1 r2) = Pop pop (subst r' x r1) (subst r' x r2)
   subst r' x (Sub r tps tpt) = Sub (subst r' x r) (subst r' x tps) (subst r' x tpt)
   subst (TermSub r) x (Inj (TermVar y _ _) _) | x == y = r
@@ -710,21 +745,29 @@ instance Pretty Expr where
   pPrint (QMark r rh rp) =
     pPrint r <+> char '?' <+> parens (pPrint rh <+> "proves" <+> pPrint rp)
 
+instance Pretty Constant where
+  pPrint (StringConstant s) = quotes $ text s
+  pPrint (IntegerConstant i) = integer i
+  pPrint (FloatingConstant f) = double f
+  pPrint BooleanNot = "not"
+  pPrint (BinaryOperator Mod) = "mod"
+  pPrint (BinaryOperator op) = parens (pPrint op)
+
 instance Pretty Reft where
   pPrintPrec _ _ (Var (TermVar x _ _)) = text x
   -- pPrintPrec _ _ (Var (TermVar x _ loc)) = text x <> "/" <> parens (pPrint loc)
-  pPrintPrec _ _ (StringLit s) = quotes $ text s
-  pPrintPrec _ _ (IntLit i) = integer i
-  pPrintPrec _ _ (FloatLit f) = double f
+  pPrintPrec _ _ (Const c) = pPrint c
   pPrintPrec _ _ (DC c) = text c
+  pPrintPrec l p (Neg r) =
+    maybeParens (p > appPrec) $ "not" <+> pPrintPrec l (appPrec + 1) r
+  pPrintPrec l p (BopWithTypes bop tps r1 r2) =
+    maybeParens (p > bopPrec bop) $
+      pPrintPrec l (bopPrec bop) r1 <+> pPrint bop <+> hsep (map (brackets . pPrint) tps)
+        <+> pPrintPrec l (bopPrec bop) r2
   pPrintPrec l p (App r1 r2) =
     maybeParens (p > appPrec) $ pPrintPrec l p r1 <+> pPrintPrec l (appPrec + 1) r2
   pPrintPrec l p (TyApp r tp) =
     maybeParens (p > appPrec) $ pPrintPrec l p r <+> pPrint tp
-  pPrintPrec l p (Neg r) =
-    maybeParens (p > appPrec) $ "not" <+> pPrintPrec l (appPrec + 1) r
-  pPrintPrec l p (Bop bop r1 r2) =
-    maybeParens (p > bopPrec bop) $ pPrintPrec l (bopPrec bop) r1 <+> pPrint bop <+> pPrintPrec l (bopPrec bop) r2
   pPrintPrec l p (Pop pop r1 r2) =
     maybeParens (p > popPrec pop) $ pPrintPrec l (popPrec pop) r1 <+> pPrint pop <+> pPrintPrec l (popPrec pop) r2
   pPrintPrec _ p (Sub r from to) =

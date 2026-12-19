@@ -14,12 +14,14 @@ module Language.Haskell.Liquid.RefCore.Extract
   , outPath
   ) where
 
+import Control.Exception (evaluate)
 import Control.Monad (forM, forM_, unless, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.State.Strict (runStateT)
 import GHC.Tc.Utils.Monad (TcM)
 import qualified Data.Binary as Bin
 import Data.Bifunctor (bimap)
+import qualified Data.ByteString.Lazy as BL
 import Data.Char (isSpace)
 import Data.List (intercalate, isPrefixOf, nub)
 import qualified Data.Map.Strict as M
@@ -154,10 +156,13 @@ outPath out meta = binFolder meta </> (cmModuleName meta ++ outPostfix out)
 
 writeIlhBin :: CalcMeta -> [Calc.Decl] -> IO ()
 writeIlhBin meta calcSource = do
+    let encoded = Bin.encode calcSource
+    -- Force extraction before opening the output file.
+    _ <- evaluate (BL.length encoded)
     createDirectoryIfMissing True (binFolder meta)
     let path = outPath Bin meta
     putStrLn ("Writing serialized Calculus to " ++ path)
-    Bin.encodeFile path calcSource
+    BL.writeFile path encoded
 
 -- | Pretty-print a list of declarations to a file with the given filename
 --   suffix.
