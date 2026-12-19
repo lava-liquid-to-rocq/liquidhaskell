@@ -101,7 +101,7 @@ parsePData predicateTypes modId (PData cs typConstrs contexts) =
               (_, (_, result, _)) = Calc.arrs tp
               instantiation = case result of
                 Calc.TC _ args ->
-                  [(Calc.Rename param, v) | (param, Calc.RefType _ (Calc.TyVar v) _) <- zip vars args]
+                  [(Calc.RenameType param, v) | (param, Calc.RefType _ (Calc.TyVar v) _) <- zip vars args]
                 _ -> []
               -- The datatype context can bind only parameters of the result.
               mentionsOnlyParameters constraint =
@@ -157,7 +157,10 @@ parseDef (Def dname args body _, Just sig, b) =
         && not (maybe False (all isDigit . removePrefix "x") (stripPrefix "lq_tmp" name))
     (sigTyArgs, Calc.QualifiedType context sigRenamed) =
       Calc.splitScheme (Calc.renameSchemeParams argNames sig)
-    bodyRenamed = Calc.substs [(Calc.Rename new, old) | ((old, _), new) <- zip args argNames, old /= new] body
+    bodyRenamed = Calc.substs
+      [(eitherRename binder new, old) | ((old, _), binder, new) <- zip3 args sigBinders argNames, old /= new] body
+    eitherRename Nothing = Calc.RenameType
+    eitherRename (Just _) = Calc.Rename
     (sigArgs, sRes) = signatureToArgsRet sigRenamed
     termArgs = [name | (name, Just _) <- zip argNames sigBinders]
     fullTp = Calc.mkScheme sigTyArgs (Calc.QualifiedType context (Calc.mkArrows (zip termArgs sigArgs) retTp))

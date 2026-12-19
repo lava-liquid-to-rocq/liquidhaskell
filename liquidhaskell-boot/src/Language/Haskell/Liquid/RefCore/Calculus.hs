@@ -358,7 +358,7 @@ mkApplications hd tpArgs args = foldl App (foldl TyApp hd tpArgs) args
 renameParams :: [Id] -> RefType -> RefType
 renameParams (y : ys) tp0@(ArrType x tpx tp)
   | x == y = ArrType x tpx (renameParams ys tp)
-  | y `Set.member` freeVars tp =
+  | y `Set.member` freeTermVars tp =
       error . render $ "Name clash while renaming variable" <+> text x <+> "to" <+> text y <+> "in" <+> pPrint tp0
   | otherwise = ArrType y tpx (renameParams ys (subst (Rename y) x tp))
 renameParams _ tp = tp
@@ -368,23 +368,52 @@ renameSchemeParams :: [Id] -> TypeScheme -> TypeScheme
 renameSchemeParams [] tp = tp
 renameSchemeParams (β : ys) tp0@(FAType α tp)
   | α == β = FAType α (renameSchemeParams ys tp)
-  | β `Set.member` freeVars tp =
+  | β `Set.member` freeTypeVars tp =
       error . render $ "Name clash while renaming variable" <+> text α <+> "to" <+> text β <+> "in" <+> pPrint tp0
-  | otherwise = FAType β (renameSchemeParams ys (subst (Rename β) α tp))
+  | otherwise = FAType β (renameSchemeParams ys (subst (RenameType β) α tp))
 renameSchemeParams ys (Scheme (QualifiedType context tp)) =
   Scheme (QualifiedType context (renameParams ys tp))
 
 -- ** Substitution and free variables
 
-data Subable = TypeSub RefType | TermSub Reft | Rename Id
+data Subable
+  = TypeSub RefType
+  | TermSub Reft
+  | ProjectedSub Reft -- The replacement already represents the projected value.
+  | Rename Id
+  | RenameType Id
+
+termReplacement :: Subable -> Maybe Reft
+termReplacement (TermSub r) = Just r
+termReplacement (ProjectedSub r) = Just r
+termReplacement _ = Nothing
 
 -- | Free variables of a subable term
--- Defined separately because we do not know if a Rename variable is a type or
--- term variable, and thus cannot define freeVarsMap
 subableFreeVars :: Subable -> Set Id
 subableFreeVars (TypeSub tp) = freeVars tp
 subableFreeVars (TermSub r) = freeVars r
+subableFreeVars (ProjectedSub r) = freeVars r
 subableFreeVars (Rename x) = Set.singleton x
+subableFreeVars (RenameType x) = Set.singleton x
+
+typeSubstitution :: Subable -> Bool
+typeSubstitution (TypeSub _) = True
+typeSubstitution (RenameType _) = True
+typeSubstitution _ = False
+
+subableFreeTerms :: Subable -> Set Id
+subableFreeTerms (TypeSub tp) = freeTermVars tp
+subableFreeTerms (TermSub r) = freeTermVars r
+subableFreeTerms (ProjectedSub r) = freeTermVars r
+subableFreeTerms (Rename x) = Set.singleton x
+subableFreeTerms (RenameType _) = Set.empty
+
+subableFreeTypes :: Subable -> Set Id
+subableFreeTypes (TypeSub tp) = freeTypeVars tp
+subableFreeTypes (TermSub r) = freeTypeVars r
+subableFreeTypes (ProjectedSub r) = freeTypeVars r
+subableFreeTypes (Rename _) = Set.empty
+subableFreeTypes (RenameType x) = Set.singleton x
 
 -- * Typeclass related to free variables
 
@@ -415,6 +444,12 @@ freeTypeVars = Map.keysSet . Map.filter isNothing . freeVarsMap
 freeVars :: (HasVars a) => a -> Set Id
 freeVars = Map.keysSet . freeVarsMap
 
+withoutTerm :: Id -> Map Id (Maybe a) -> Map Id (Maybe a)
+withoutTerm x = Map.update (\var -> if isNothing var then Just var else Nothing) x
+
+withoutType :: Id -> Map Id (Maybe a) -> Map Id (Maybe a)
+withoutType x = Map.update (\var -> if isNothing var then Nothing else Just var) x
+
 -- | return a variable fresh wrt to the free and bound variables in the second argument
 fresh :: (HasVars a) => Id -> a -> Id
 fresh x tm = freshVar x (freeVars tm `Set.union` boundVars tm)
@@ -442,28 +477,32 @@ instance HasVars Reft where
   boundVars (Inj _ tp) = boundVars tp
   boundVars (Proj _ r) = boundVars r
 
-  subst (TermSub r') x (Var (TermVar y _ _)) | y == x = r'
+  subst replacement x (Var (TermVar y _ _))
+    | y == x, Just r' <- termReplacement replacement = r'
   subst (Rename z) x (Var (TermVar y tp loc)) | y == x = Var (TermVar z tp loc)
   subst _ _ r0@(Var {}; Const _; DC _) = r0
   subst r' x (App h arg) = App (subst r' x h) (subst r' x arg)
   subst r' x (TyApp r tp) = TyApp (subst r' x r) (subst r' x tp)
   subst r' x (Pop pop r1 r2) = Pop pop (subst r' x r1) (subst r' x r2)
   subst r' x (Sub r tps tpt) = Sub (subst r' x r) (subst r' x tps) (subst r' x tpt)
-  subst (TermSub r) x (Inj (TermVar y _ _) _) | x == y = r
+  subst replacement x (Inj (TermVar y _ _) _)
+    | x == y, Just r' <- termReplacement replacement = r'
   subst (Rename z) x (Inj (TermVar y tp loc) target)
     | x == y =
         Inj (TermVar z tp loc) (subst (Rename z) x target)
   subst s x (Inj v tp) = Inj v (subst s x tp)
+  subst (ProjectedSub r') x (Proj kind (Var (TermVar y _ _)))
+    | x == y, kind /= Sig2 = r'
   subst r' x (Proj kind r) = Proj kind (subst r' x r)
 
 instance HasVars Expr where
   freeVarsMap (Reft r) = freeVarsMap r
   freeVarsMap (Let x tp ex e) =
-    freeVarsMap tp `Map.union` Map.delete x (freeVarsMap [ex, e])
+    freeVarsMap tp `Map.union` withoutTerm x (freeVarsMap [ex, e])
   freeVarsMap (Case r branches _) =
     freeVarsMap r `Map.union` Map.unions (map fvBranch branches)
     where
-      fvBranch ((_, ys), ebr) = freeVarsMap ebr `Map.withoutKeys` Set.fromList (map fst ys)
+      fvBranch ((_, ys), ebr) = foldr (withoutTerm . fst) (freeVarsMap ebr) ys
   freeVarsMap (QMark r rh rp) = freeVarsMap [r, rh, Reft rp]
 
   boundVars (Reft r) = boundVars r
@@ -477,37 +516,37 @@ instance HasVars Expr where
 
   subst r x (Reft re) = Reft $ subst r x re
   subst r x (Let y tp ey e')
-    | y == x = Let y (subst r x tp) (subst r x ey) e'
-    | y `Set.member` subableFreeVars r && x `Set.member` freeVars e' =
+    | y == x, not (typeSubstitution r) = Let y (subst r x tp) (subst r x ey) e'
+    | y `Set.member` subableFreeTerms r && x `Set.member` freeVars e' =
         Let z (subst r x tp) (subst r x ey) (substs [(r, x), (Rename z, y)] e')
     | otherwise = Let y (subst r x tp) (subst r x ey) (subst r x e')
     where
-      z = freshVar y (subableFreeVars r `Set.union` freeVars (Let y tp ey e'))
+      z = freshVar y (Set.unions [subableFreeVars r, freeVars (Let y tp ey e'), boundVars (Let y tp ey e')])
   subst r x (Case r' branches genVars) =
     Case (subst r x r') (map substBranch branches) genVars
     where
       substBranch br@((_, ys), ebr)
-        | x `elem` map fst ys || maybe True (notElem x . freeVars) ebr = br
+        | (x `elem` map fst ys && not (typeSubstitution r)) || maybe True (notElem x . freeVars) ebr = br
       substBranch ((c, ys), ebr) = ((c, ys'), subst r x $ substs α ebr)
         where
           freshYs = foldr freshVars [] ys
           α = map (first Rename) . filter (uncurry (/=)) $ zipWith (\(y, _) z -> (z, y)) ys freshYs
           ys' = zipWith (\(_, b) z -> (z, b)) ys freshYs
           freshVars (y, _) vars =
-            if y `elem` subableFreeVars r
+            if y `elem` subableFreeTerms r
               then freshVar y (fvre `Set.union` Set.fromList vars) : vars
               else y : vars
-          fvre = subableFreeVars r `Set.union` freeVars (Case r' branches genVars)
+          fvre = Set.unions [subableFreeVars r, freeVars (Case r' branches genVars), boundVars (Case r' branches genVars)]
   subst r x (QMark r' rh rp) = QMark (subst r x r') (subst r x rh) (subst r x rp)
 
 instance HasVars RefType where
-  freeVarsMap (RefType x tp r) = fvtp `Map.union` Map.delete x (freeVarsMap r)
+  freeVarsMap (RefType x tp r) = fvtp `Map.union` withoutTerm x (freeVarsMap r)
     where
       fvtp = case tp of
         Builtin _ -> Map.empty
         TC _ tps -> freeVarsMap tps
         TyVar α -> Map.singleton α Nothing
-  freeVarsMap (ArrType x tpx tp) = freeVarsMap tpx `Map.union` Map.delete x (freeVarsMap tp)
+  freeVarsMap (ArrType x tpx tp) = freeVarsMap tpx `Map.union` withoutTerm x (freeVarsMap tp)
 
   boundVars (RefType x tp r) = Set.unions [Set.singleton x, bvtp, boundVars r]
     where
@@ -530,16 +569,16 @@ instance HasVars QualifiedType where
 
 instance HasVars TypeScheme where
   freeVarsMap (Scheme tp) = freeVarsMap tp
-  freeVarsMap (FAType α tp) = Map.delete α (freeVarsMap tp)
+  freeVarsMap (FAType α tp) = withoutType α (freeVarsMap tp)
 
   boundVars (Scheme tp) = boundVars tp
   boundVars (FAType α tp) = Set.insert α (boundVars tp)
 
   subst r x (Scheme tp) = Scheme (subst r x tp)
   subst r x scheme@(FAType α tp)
-    | α == x || x `Set.notMember` freeVars tp = scheme
-    | α `Set.member` subableFreeVars r =
-        FAType β (substs [(r, x), (Rename β, α)] tp)
+    | α == x, typeSubstitution r = scheme
+    | α `Set.member` subableFreeTypes r =
+        FAType β (substs [(r, x), (RenameType β, α)] tp)
     | otherwise = FAType α (subst r x tp)
     where
       β = freshVar α (Set.unions [subableFreeVars r, freeVars tp, boundVars tp])
@@ -550,10 +589,14 @@ instance HasVars TypeScheme where
 -- Otherwise, we eliminate superfluous True
 -- The alternative is to never eliminate superfluous True, which just makes the output more heavy
 substInType :: Bool -> Subable -> Id -> RefType -> RefType
-substInType underTC (TypeSub tp) α tp0@(RefType x (TyVar α') rx) | α == α' =
+substInType underTC replacement@(TypeSub tp) α tp0@(RefType x (TyVar α') rx) | α == α' =
   case tp of
     RefType y b ry ->
-      RefType y b (if keepTrue b then Bop And ry (subst (Rename y) x rx) else mkAnd [ry, subst (Rename y) x rx])
+      let z
+            | y `Set.member` freeTermVars tp || (x /= y && y `Set.member` freeTermVars rx) = fresh y [tp, tp0]
+            | otherwise = y
+          predicates = [subst (Rename z) y ry, subst replacement α (subst (Rename z) x rx)]
+       in RefType z b (if keepTrue b then foldl1 (Bop And) predicates else mkAnd predicates)
     ArrType {} ->
       if rx == ttTm
         then tp
@@ -566,19 +609,19 @@ substInType underTC (TypeSub tp) α tp0@(RefType x (TyVar α') rx) | α == α' =
     keepTrue (Builtin _) = underTC
     keepTrue b = underTC && b `elem` builtinTCs
 substInType _ r x (RefType y b reft)
-  | y == x = RefType y bSubbed reft
-  | y `Set.member` subableFreeVars r && x `Set.member` freeVars reft =
+  | y == x, not (typeSubstitution r) = RefType y bSubbed reft
+  | y `Set.member` subableFreeTerms r && x `Set.member` freeVars reft =
       RefType z bSubbed (substs [(r, x), (Rename z, y)] reft)
   | otherwise = RefType y bSubbed (subst r x reft)
   where
     z = freshVar y (Set.unions [subableFreeVars r, freeVars reft, boundVars reft])
     bSubbed = case b of
       TC tc tps -> TC tc (map (substInType True r x) tps)
-      TyVar α | α == x, Rename β <- r -> TyVar β
+      TyVar α | α == x, RenameType β <- r -> TyVar β
       _ -> b
 substInType underTC r x (ArrType y tpy tp')
-  | y == x = ArrType y (substInType underTC r x tpy) tp'
-  | y `Set.member` subableFreeVars r && x `Set.member` freeVars tp' =
+  | y == x, not (typeSubstitution r) = ArrType y (substInType underTC r x tpy) tp'
+  | y `Set.member` subableFreeTerms r && x `Set.member` freeVars tp' =
       ArrType z (substInType underTC r x tpy) (substs [(r, x), (Rename z, y)] tp')
   | otherwise = ArrType y (substInType underTC r x tpy) (substInType underTC r x tp')
   where
@@ -618,7 +661,7 @@ instance Eq TypeScheme where
   Scheme tp1 == Scheme tp2 = tp1 == tp2
   tp1@(FAType x tp1') == tp2@(FAType y tp2') =
     let z = fresh x [tp1, tp2]
-        (α1, α2) = if x /= y then ([(Rename z, x)], [(Rename z, y)]) else ([], [])
+        (α1, α2) = if x /= y then ([(RenameType z, x)], [(RenameType z, y)]) else ([], [])
      in substs α1 tp1' == substs α2 tp2'
   _ == _ = False
 
