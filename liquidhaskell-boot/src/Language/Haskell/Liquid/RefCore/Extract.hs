@@ -117,7 +117,7 @@ extractCalculus sinfo = do
         defDecls = combineDefsAndLemmas $ pairLHDefsWithSigs moduleId lhDefs specMap (pb_vars pb)
         importDecls = [mkImportDecl predicateTypes moduleId pdata specs' modName | (modName, pdata, specs') <- imported]
         -- Note: declarations are emitted in source order.
-        calcSource = importDecls ++ dataDecls ++ defDecls
+        calcSource = qualifyDatatypeUses (importDecls ++ dataDecls ++ defDecls)
         meta = CalcMeta target modulename
     liftIO $ do
       importedSourceFiles <- getImportFiles examplesFolder importNames
@@ -131,6 +131,69 @@ extractCalculus sinfo = do
     pure (calcSource, meta)
   where
     filename = Specs.giTarget $ Specs.giSrc $ s_targetInfo sinfo
+
+-- | Referring to a refined datatype requires its class context at the type
+-- arguments of the reference. Record that context in exported schemes and in
+-- datatypes with fields that use other refined datatypes.
+qualifyDatatypeUses :: [Calc.Decl] -> [Calc.Decl]
+qualifyDatatypeUses decls = map qualify decls
+  where
+    datatypes = M.fromList (concatMap collect decls)
+
+    collect (Calc.Data name params context constructors) =
+      [(name, (params, context, map snd constructors))]
+    collect (Calc.Import _ imported) = concatMap collect imported
+    collect Calc.Definition {} = []
+
+    qualify (Calc.Definition name scheme body reflected) =
+      let (params, Calc.QualifiedType context tp) = Calc.splitScheme scheme
+          inherited = typeContext S.empty tp
+       in Calc.Definition name (Calc.mkScheme params (Calc.QualifiedType (nub (context ++ inherited)) tp)) body reflected
+    qualify (Calc.Data name params context constructors) =
+      Calc.Data name params (nub (context ++ fieldContext (S.singleton name) (map snd constructors))) constructors
+    qualify (Calc.Import name imported) = Calc.Import name (map qualify imported)
+
+    fieldContext seen constructors =
+      [ instantiate renames constraint
+      | scheme <- constructors
+      , let (_, Calc.QualifiedType _ tp) = Calc.splitScheme scheme
+            (fields, (_, result, _)) = Calc.arrs tp
+            renames = case result of
+              Calc.TC name args
+                | Just (params, _, _) <- M.lookup name datatypes ->
+                    M.fromList [(v, carrier (Calc.TyVar param)) | (param, Calc.RefType _ (Calc.TyVar v) _) <- zip params args]
+              _ -> M.empty
+      , (_, field) <- fields
+      , constraint <- typeContext seen field
+      ]
+
+    typeContext seen (Calc.ArrType _ arg result) =
+      typeContext seen arg ++ typeContext seen result
+    typeContext seen (Calc.RefType _ (Calc.TC name args) _) =
+      own ++ concatMap (typeContext seen) args
+      where
+        own = case M.lookup name datatypes of
+          Just (params, context, constructors) ->
+            let inherited
+                  | name `S.member` seen = []
+                  | otherwise = fieldContext (S.insert name seen) constructors
+                env = M.fromList (zip params args)
+             in filter (not . S.null . Calc.freeTypeVars) $
+                  map (instantiate env) (context ++ inherited)
+          Nothing -> []
+    typeContext _ Calc.RefType {} = []
+
+    -- Evidence is indexed by the carrier. Simultaneous instantiation also
+    -- handles a datatype used at a permutation of its own parameters.
+    instantiate env (Calc.ClassConstraint cls args) =
+      Calc.ClassConstraint cls (map (go env) args)
+    go env (Calc.RefType _ (Calc.TyVar v) _) =
+      maybe (carrier (Calc.TyVar v)) (go M.empty) (M.lookup v env)
+    go env (Calc.RefType _ (Calc.TC name args) _) =
+      carrier (Calc.TC name (map (go env) args))
+    go _ (Calc.RefType _ base _) = carrier base
+    go env (Calc.ArrType _ arg result) = Calc.ArrType "_" (go env arg) (go env result)
+    carrier base = Calc.RefType "_" base Calc.ttTm
 
 -- | Output formats for the un-elaborated Calculus produced by extraction.
 data OUT = Text | Bin
